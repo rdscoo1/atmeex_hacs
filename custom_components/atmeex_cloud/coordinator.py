@@ -28,6 +28,7 @@ from .api import (
     AtmeexDevice,
     AtmeexProtocolError,
     AtmeexRateLimitError,
+    device_needs_detail,
 )
 from .const import (
     DOMAIN,
@@ -186,22 +187,8 @@ class AtmeexCoordinator(DataUpdateCoordinator[AtmeexCoordinatorData]):
 
     @staticmethod
     def _needs_detail(device: AtmeexDevice) -> bool:
-        """Return whether a list item lacks core device state.
-
-        Presence-based, matching the plan contract: a list item is complete
-        when it carries condition/settings sections and both a power and a fan
-        field. Field *validity* is not checked here — an invalid literal must
-        surface through state normalization (as a truthful UpdateFailed), not be
-        masked by a detail fetch.
-        """
-        if not device.condition_present or not device.settings_present:
-            return True
-
-        condition = device.condition
-        settings = device.settings
-        has_power = "pwr_on" in condition or "u_pwr_on" in settings
-        has_fan = "fan_speed" in condition or "u_fan_speed" in settings
-        return not (has_power and has_fan)
+        """Return whether a list item lacks core device state."""
+        return device_needs_detail(device)
 
     @staticmethod
     def _merge_detail_source(

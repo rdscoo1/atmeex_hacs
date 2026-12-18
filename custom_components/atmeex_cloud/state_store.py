@@ -7,7 +7,7 @@ import time
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from .api import AtmeexDevice, AtmeexState
+from .api import AtmeexDevice, AtmeexState, device_needs_detail
 from .const import DEVICE_RETIRE_GRACE_SEC
 from .helpers import normalize_device_id
 
@@ -126,6 +126,30 @@ class AtmeexStateStore:
         }
         return StateStoreUpdate(self._data, True, removed)
 
+    def _websocket_may_mark_online(
+        self,
+        key: str,
+        current_device: AtmeexDevice,
+        device_delta: Mapping[str, Any] | None,
+    ) -> bool:
+        """Whether a push may set ``online`` for this device.
+
+        A device the inventory confirmed absent stays offline until a poll
+        lists it again, and a device that never had real detail stays offline
+        until it has core state — a partial push must not expose a guessed
+        "off" built from a bare list item.
+        """
+        if self.is_confirmed_absent(key):
+            return False
+        if not device_needs_detail(current_device):
+            return True
+        fields = {
+            path: value
+            for path, value in _flatten_device(device_delta or {}).items()
+            if path not in ("device.online", "device.id")
+        }
+        return not device_needs_detail(_rebuild_device(current_device, fields))
+
     def apply_websocket_delta(
         self,
         device_id: int | str,
@@ -138,6 +162,12 @@ class AtmeexStateStore:
         current_device = current_map.get(key)
         if current_device is None:
             return StateStoreUpdate(self._data, False)
+        if not self._websocket_may_mark_online(key, current_device, device_delta):
+            state_delta = {k: v for k, v in state_delta.items() if k != "online"}
+            if device_delta:
+                device_delta = {
+                    k: v for k, v in device_delta.items() if k != "online"
+                }
         device_map = dict(current_map)
         states = dict(self._data.get("states", {}))
         changed: set[tuple[str, str]] = set()

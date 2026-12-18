@@ -237,6 +237,24 @@ class AtmeexDevice:
         return data
 
 
+def device_needs_detail(device: AtmeexDevice) -> bool:
+    """Return whether a device lacks core state (power and fan).
+
+    Presence-based: a device is complete when it carries condition/settings
+    sections and both a power and a fan field. Field *validity* is not checked
+    here — an invalid literal must surface through state normalization (as a
+    truthful UpdateFailed), not be masked by a detail fetch.
+    """
+    if not device.condition_present or not device.settings_present:
+        return True
+
+    condition = device.condition
+    settings = device.settings
+    has_power = "pwr_on" in condition or "u_pwr_on" in settings
+    has_fan = "fan_speed" in condition or "u_fan_speed" in settings
+    return not (has_power and has_fan)
+
+
 @dataclass(slots=True)
 class AtmeexState:
     """Normalized state retaining the legacy outward device ID."""
@@ -853,9 +871,7 @@ class AtmeexApi:
         device_id: int | str,
         body: dict[str, Any],
         action_name: str,
-        timeout: int = API_REQUEST_TIMEOUT_SEC,
     ) -> None:
-        del timeout
         await self._request(
             "PUT",
             _device_url(device_id, "/params"),
