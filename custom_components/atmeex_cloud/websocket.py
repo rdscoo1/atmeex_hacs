@@ -23,7 +23,7 @@ from typing import Any
 import aiohttp
 from aiohttp import ClientWebSocketResponse, WSMsgType
 
-from .api import ApiError
+from .api import ApiError, AtmeexAuthenticationError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -150,8 +150,13 @@ class WebSocketManager:
                 if allow_recovery:
                     try:
                         await self._on_token_refresh()
-                    except ApiError:
+                    except AtmeexAuthenticationError:
                         self._request_reauth()
+                        return False
+                    except ApiError:
+                        # The cloud was unreachable, not the credentials
+                        # rejected: retry with backoff instead of reauth.
+                        self._record_transport_failure()
                         return False
                     return await self._connect_once(allow_recovery=False)
                 self._request_reauth()
@@ -323,8 +328,12 @@ class WebSocketManager:
             else:
                 try:
                     await self._on_token_refresh()
-                except ApiError:
+                except AtmeexAuthenticationError:
                     self._request_reauth()
+                except ApiError:
+                    # Transient refresh failure: the socket is recycled below
+                    # and the listener reconnects with backoff.
+                    pass
             await self._close_active_socket()
             return
         if not self._is_valid_state_message(message):

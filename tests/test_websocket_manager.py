@@ -8,7 +8,12 @@ import pytest
 from aiohttp import WSMsgType
 
 import custom_components.atmeex_cloud.websocket as websocket_mod
-from custom_components.atmeex_cloud.api import ApiError
+from custom_components.atmeex_cloud.api import (
+    ApiError,
+    AtmeexAuthenticationError,
+    AtmeexConnectionError,
+    AtmeexRateLimitError,
+)
 from custom_components.atmeex_cloud.websocket import WebSocketConfig, WebSocketManager
 
 
@@ -262,12 +267,12 @@ async def test_handshake_auth_recovers_once_before_reauth():
 
 
 @pytest.mark.asyncio
-async def test_handshake_recovery_api_error_requests_one_shot_reauth(caplog):
+async def test_handshake_recovery_auth_error_requests_one_shot_reauth(caplog):
     recovered = AsyncMock(
-        side_effect=ApiError(
+        side_effect=AtmeexAuthenticationError(
             "async_refresh_access_token",
             "private refresh response",
-            status=503,
+            status=401,
         )
     )
     reauth = MagicMock()
@@ -374,6 +379,106 @@ async def test_message_callback_error_does_not_reset_auth_or_log_detail(caplog):
     assert manager._application_unauthorized_count == 2
     assert manager._last_message_time == 0.0
     assert "private callback data" not in caplog.text
+
+
+def _transient_refresh_errors():
+    return [
+        pytest.param(
+            AtmeexConnectionError(
+                "async_refresh_access_token",
+                "private refresh response",
+                status=503,
+            ),
+            id="cloud-503",
+        ),
+        pytest.param(
+            AtmeexConnectionError(
+                "async_refresh_access_token", "private refresh response"
+            ),
+            id="transport",
+        ),
+        pytest.param(
+            AtmeexRateLimitError(
+                "async_refresh_access_token",
+                "private refresh response",
+                status=429,
+                retry_after=None,
+            ),
+            id="rate-limit",
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _transient_refresh_errors())
+async def test_handshake_transient_refresh_failure_keeps_reconnecting(
+    error, caplog
+):
+    """A network failure while refreshing the token is not a bad credential."""
+    recovered = AsyncMock(side_effect=error)
+    reauth = MagicMock()
+    session = _HandshakeFailureSession(status=401)
+    manager = _manager(
+        session,
+        on_token_refresh=recovered,
+        on_auth_failure=reauth,
+        config=WebSocketConfig(reconnect_delay_min=60.0, reconnect_delay_max=60.0),
+    )
+
+    assert await manager.connect() is False
+    recovered.assert_awaited_once()
+    reauth.assert_not_called()
+    assert manager._reauth_requested is False
+    assert manager._running is True
+    assert manager._transport_failures == 1
+    assert manager._reconnect_task is not None
+    assert "private refresh response" not in caplog.text
+    await manager.disconnect()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", _transient_refresh_errors())
+async def test_unauthorized_message_transient_refresh_failure_keeps_running(
+    error,
+):
+    reauth = MagicMock()
+    manager = _manager(
+        _FlakySession(failures=0),
+        on_auth_failure=reauth,
+        on_token_refresh=AsyncMock(side_effect=error),
+    )
+    manager._running = True
+    fake_ws = _FakeWebSocket()
+    manager._ws = fake_ws
+
+    await manager._handle_message('{"type":"unauthorized"}')
+
+    reauth.assert_not_called()
+    assert manager._running is True
+    assert manager._application_unauthorized_count == 1
+    # The socket is still recycled so the listener reconnects with backoff.
+    assert fake_ws.closed is True
+
+
+@pytest.mark.asyncio
+async def test_unauthorized_message_auth_refresh_failure_requests_reauth():
+    reauth = MagicMock()
+    manager = _manager(
+        _FlakySession(failures=0),
+        on_auth_failure=reauth,
+        on_token_refresh=AsyncMock(
+            side_effect=AtmeexAuthenticationError(
+                "async_refresh_access_token", "rejected", status=401
+            )
+        ),
+    )
+    manager._running = True
+    manager._ws = _FakeWebSocket()
+
+    await manager._handle_message('{"type":"unauthorized"}')
+
+    reauth.assert_called_once()
+    assert manager._running is False
 
 
 @pytest.mark.asyncio

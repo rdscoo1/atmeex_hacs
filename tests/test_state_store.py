@@ -562,13 +562,89 @@ def test_returning_device_comes_back_online_and_clears_absence():
     assert not store.is_confirmed_absent(1)
 
 
-def test_offline_absent_device_is_forced_offline_again_after_websocket_online():
+def test_offline_absent_device_stays_offline_after_websocket_online():
     store = seed_store(device())
     store.apply_inventory([], store.capture_all(), now_mono=0.0)
     store.apply_inventory([], store.capture_all(), now_mono=60.0)
     online = store.apply_websocket_delta(1, state_delta={"online": True})
-    assert online.data["states"]["1"]["online"] is True
+    assert online.data["states"]["1"]["online"] is False
 
     third = store.apply_inventory([], store.capture_all(), now_mono=90.0)
 
     assert third.data["states"]["1"]["online"] is False
+
+
+def _list_only_device(device_id: int | str = 1) -> AtmeexDevice:
+    """A list item whose detail fetch never succeeded (published offline)."""
+    return AtmeexDevice.from_raw(
+        {"id": device_id, "name": "Breezer", "model": "Atmeex", "online": False}
+    )
+
+
+def test_websocket_delta_cannot_mark_confirmed_absent_device_online():
+    store = seed_store(device())
+    store.apply_inventory([], store.capture_all(), now_mono=0.0)
+    store.apply_inventory([], store.capture_all(), now_mono=60.0)
+    assert store.is_confirmed_absent(1)
+    online_revision = store.capture_device("1").revisions["state.online"]
+
+    update = store.apply_websocket_delta(
+        "1",
+        state_delta={"online": True, "co2_ppm": 600},
+        device_delta={"online": True, "condition": {"co2_ppm": 600}},
+    )
+
+    assert update.data["states"]["1"]["online"] is False
+    assert update.data["states"]["1"]["co2_ppm"] == 600
+    assert update.data["device_map"]["1"].condition["co2_ppm"] == 600
+    assert store.capture_device("1").revisions["state.online"] == online_revision
+
+
+def test_websocket_partial_delta_keeps_undetailed_device_offline():
+    store = seed_store(_list_only_device())
+    assert store.data["states"]["1"]["online"] is False
+
+    update = store.apply_websocket_delta(
+        "1",
+        state_delta={"online": True, "co2_ppm": 600},
+        device_delta={"online": True, "condition": {"co2_ppm": 600}},
+    )
+
+    assert update.data["states"]["1"]["online"] is False
+    assert update.data["device_map"]["1"].online is False
+    assert update.data["states"]["1"]["co2_ppm"] == 600
+    revisions = store.capture_device("1").revisions
+    assert "state.online" not in revisions
+    assert "device.online" not in revisions
+
+
+def test_websocket_delta_with_core_state_brings_undetailed_device_online():
+    store = seed_store(_list_only_device())
+
+    update = store.apply_websocket_delta(
+        "1",
+        state_delta={"online": True, "pwr_on": True, "fan_speed": 3},
+        device_delta={
+            "online": True,
+            "condition": {"pwr_on": True, "fan_speed": 2},
+        },
+    )
+
+    assert update.data["states"]["1"]["online"] is True
+    assert update.data["device_map"]["1"].online is True
+
+
+def test_websocket_delta_brings_detailed_offline_device_back_online():
+    offline = device()
+    offline.raw["online"] = False
+    store = seed_store(AtmeexDevice.from_raw(offline.raw))
+    assert store.data["states"]["1"]["online"] is False
+
+    update = store.apply_websocket_delta(
+        "1",
+        state_delta={"online": True, "co2_ppm": 600},
+        device_delta={"online": True, "condition": {"co2_ppm": 600}},
+    )
+
+    assert update.data["states"]["1"]["online"] is True
+    assert update.data["device_map"]["1"].online is True
