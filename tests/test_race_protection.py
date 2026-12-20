@@ -12,7 +12,7 @@ from custom_components.atmeex_cloud import AtmeexRuntimeData
 from custom_components.atmeex_cloud.api import ApiError, AtmeexDevice
 from custom_components.atmeex_cloud.command_executor import AtmeexCommandExecutor
 from custom_components.atmeex_cloud.fan import AtmeexFanEntity
-from custom_components.atmeex_cloud.helpers import apply_settings_update
+from custom_components.atmeex_cloud.helpers import normalize_settings_delta
 
 
 def _make_runtime():
@@ -41,7 +41,6 @@ def _make_fan_entity_with_runtime():
         api=api,
         entry_id="entry1",
         device=dev,
-        refresh_device_cb=runtime.refresh_device,
         runtime=runtime,
     )
     return fan, runtime, api, coordinator
@@ -71,10 +70,11 @@ async def test_ws_settings_update_does_not_override_in_flight_set():
     task = asyncio.create_task(fan.async_set_percentage(75))
     await api_started.wait()
 
-    coordinator.data["states"]["1"] = apply_settings_update(
-        coordinator.data["states"]["1"],
-        {"u_fan_speed": 2},
+    current = coordinator.data["states"]["1"]
+    ws_state, _device_delta = normalize_settings_delta(
+        {"u_fan_speed": 2}, current, condition={}
     )
+    coordinator.data["states"]["1"] = {**current, **ws_state}
 
     assert coordinator.data["states"]["1"]["fan_speed"] == 3
     assert fan.percentage == 71
@@ -137,7 +137,6 @@ async def test_fan_commands_for_different_devices_do_not_share_a_lock():
         api=api,
         entry_id="entry1",
         device=second_device,
-        refresh_device_cb=runtime.refresh_device,
         runtime=runtime,
     )
     first_started = asyncio.Event()
@@ -185,8 +184,8 @@ async def test_queued_fan_command_rechecks_confirmed_power_after_owner_failure()
     second = asyncio.create_task(fan.async_set_percentage(75))
     await asyncio.sleep(0)
 
-    assert runtime.get_pending(1, "fan_speed").value == 5
-    assert runtime.get_pending(1, "pwr_on").value is True
+    assert runtime.command_executor.get_pending(1, "fan_speed").value == 5
+    assert runtime.command_executor.get_pending(1, "pwr_on").value is True
 
     release_first_write.set()
     with pytest.raises(HomeAssistantError):
@@ -225,7 +224,7 @@ async def test_queued_speed_powers_on_after_turn_off_confirmation_failure():
     set_speed = asyncio.create_task(fan.async_set_percentage(75))
     await asyncio.sleep(0)
 
-    assert runtime.get_pending(1, "pwr_on").value is True
+    assert runtime.command_executor.get_pending(1, "pwr_on").value is True
 
     release_first_refresh.set()
     await asyncio.gather(turn_off, set_speed)

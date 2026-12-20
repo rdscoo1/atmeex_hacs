@@ -8,11 +8,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 
 from .api import AtmeexDevice
-from .command_executor import (
-    AtmeexCommandExecutor,
-    CommandCoroutineFactory,
-    RecoveryRefresh,
-)
+from .command_executor import AtmeexCommandExecutor, CommandCoroutineFactory
 from .const import DOMAIN
 from .helpers import parse_atmeex_bool
 
@@ -47,7 +43,6 @@ class AtmeexEntityMixin:
     coordinator: Any  # CoordinatorEntity уже дает .coordinator
     _device_id: int | str
     _device_meta: AtmeexDevice
-    _refresh_device_cb: RecoveryRefresh | None = None
 
     @property
     def _device_id_str(self) -> str:
@@ -64,13 +59,6 @@ class AtmeexEntityMixin:
     def _device_state(self) -> dict[str, Any]:
         data = getattr(self.coordinator, "data", None) or {}
         return (data.get("states", {}) or {}).get(self._device_id_str, {}) or {}
-
-    async def _refresh(self) -> None:
-        """Refresh this device, preferring targeted refresh callback when available."""
-        if callable(self._refresh_device_cb):
-            await self._refresh_device_cb(self._device_id)
-            return
-        await self.coordinator.async_request_refresh()
 
     def _state_with_pending(
         self,
@@ -90,17 +78,8 @@ class AtmeexEntityMixin:
 
     @property
     def _command_executor(self) -> AtmeexCommandExecutor:
-        """Entry-owned executor, or a lazily created per-entity fallback."""
-        runtime = getattr(self, "_runtime", None)
-        executor = getattr(runtime, "command_executor", None)
-        if executor is None:
-            executor = getattr(self, "_fallback_command_executor", None)
-            if executor is None:
-                executor = AtmeexCommandExecutor(
-                    lambda _device_id: self._refresh()
-                )
-                self._fallback_command_executor = executor
-        return executor
+        """The entry-owned executor that serializes commands per device."""
+        return self._runtime.command_executor
 
     def _target_setting(self, field: str) -> Any:
         """Return the cloud's stored target for a state field, or None.

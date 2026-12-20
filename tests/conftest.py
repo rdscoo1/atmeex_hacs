@@ -210,3 +210,55 @@ def make_runtime(hass, entry, api, coordinator, *, websocket_manager=None):
     )
     entry.runtime_data = runtime
     return runtime
+
+
+def coordinator_entry_kwargs() -> dict:
+    """Kwargs for a bare DataUpdateCoordinator across HA versions.
+
+    Newer HA raises when a coordinator is built inside a config-entry context
+    without an explicit ``config_entry``; older HA has no such parameter.
+    Mirrors AtmeexCoordinator's own feature check.
+    """
+    import inspect
+
+    from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+
+    if "config_entry" in inspect.signature(DataUpdateCoordinator.__init__).parameters:
+        return {"config_entry": None}
+    return {}
+
+
+def make_test_runtime(coordinator, api=None):
+    """Entry runtime for entity tests whose refresh goes to the coordinator."""
+    from unittest.mock import AsyncMock
+
+    from custom_components.atmeex_cloud.runtime import AtmeexRuntimeData
+
+    async def _refresh(_device_id):
+        await coordinator.async_request_refresh()
+
+    return AtmeexRuntimeData(
+        api=api,
+        coordinator=coordinator,
+        refresh_device=AsyncMock(side_effect=_refresh),
+    )
+
+
+def install_pending(executor, device_id, attribute, value):
+    """Install one immediately confirmable optimistic value (test seam).
+
+    Equivalent to a command that already wrote and confirmed-ready, with the
+    normal TTL running from now.
+    """
+    import time
+
+    generation = executor._next_generation()
+    executor._install_pending(
+        device_id,
+        generation,
+        {attribute: value},
+        expires_at=time.monotonic() + executor._pending_ttl,
+    )
+    executor._executed_generations.add(generation)
+    executor._confirmation_ready_generations.add(generation)
+    return generation

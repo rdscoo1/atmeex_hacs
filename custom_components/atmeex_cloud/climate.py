@@ -1,17 +1,16 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import logging
 import math
-from typing import Any, Callable, Awaitable
+from typing import Any
 from .helpers import (
     HUM_ALLOWED,
     breezer_mode_from_state,
     c_to_deci,
     deci_to_c,
     humidity_to_stage,
-    quantize_humidity,
 )
+from .compat import HAS_NATIVE_CLIMATE_TEMPERATURES
 from .entity_base import (
     AtmeexEntityMixin,
     setup_dynamic_device_entities,
@@ -78,7 +77,6 @@ async def async_setup_entry(
                 api=api,
                 entry_id=entry.entry_id,
                 device=dev,
-                refresh_device_cb=runtime.refresh_device,
                 runtime=runtime,
             )
         ]
@@ -114,7 +112,10 @@ class AtmeexClimateEntity(AtmeexEntityMixin, CoordinatorEntity, ClimateEntity):
     """
 
     _attr_hvac_modes = [HVACMode.HEAT, HVACMode.FAN_ONLY, HVACMode.OFF]
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    if HAS_NATIVE_CLIMATE_TEMPERATURES:
+        _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
+    else:  # Home Assistant before the native_* climate rename
+        _attr_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_precision = PRECISION_HALVES
     _attr_target_temperature_step = 0.5
     _attr_min_temp = 10
@@ -134,15 +135,13 @@ class AtmeexClimateEntity(AtmeexEntityMixin, CoordinatorEntity, ClimateEntity):
         api,
         entry_id: str | None,
         device: AtmeexDevice,
-        refresh_device_cb: Callable[[int | str], Awaitable[None]] | None = None,
-        runtime: AtmeexRuntimeData | None = None,
+        runtime: AtmeexRuntimeData,
     ) -> None:
         super().__init__(coordinator)
         self.api = api
         self._entry_id = entry_id
         self._device_meta = device
         self._device_id = device.id
-        self._refresh_device_cb = refresh_device_cb
         self._runtime = runtime
 
         self._attr_unique_id = f"{device.id}_climate"
@@ -287,11 +286,11 @@ class AtmeexClimateEntity(AtmeexEntityMixin, CoordinatorEntity, ClimateEntity):
     # ---------- температура ----------
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         return deci_to_c(self._device_state.get("temp_room"))
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         target = deci_to_c(
             self._state_with_pending(
                 "u_temp_room", self._device_state.get("u_temp_room")
@@ -303,6 +302,11 @@ class AtmeexClimateEntity(AtmeexEntityMixin, CoordinatorEntity, ClimateEntity):
         ):
             return target
         return None
+
+    if not HAS_NATIVE_CLIMATE_TEMPERATURES:
+        # Home Assistant before the native_* rename reads the old names.
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @callback
     def _handle_coordinator_update(self) -> None:

@@ -17,7 +17,7 @@ from custom_components.atmeex_cloud.const import (
     DOMAIN,
     PLATFORMS,
 )
-from custom_components.atmeex_cloud.helpers import to_bool, _normalize_device_state
+from custom_components.atmeex_cloud.helpers import _normalize_device_state
 from custom_components.atmeex_cloud.coordinator import (
     AtmeexCoordinator as RealAtmeexCoordinator,
 )

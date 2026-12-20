@@ -18,10 +18,12 @@ from custom_components.atmeex_cloud.fan import AtmeexFanEntity
 from custom_components.atmeex_cloud.sensor import AtmeexCO2Sensor
 from custom_components.atmeex_cloud.select import AtmeexBreezerSelect, BREEZER_OPTIONS
 from custom_components.atmeex_cloud.runtime import AtmeexRuntimeData
+from tests.conftest import make_test_runtime
 from tests.test_climate import _make_entity, _make_entity_with_runtime
 from tests.test_fan import _make_fan_entity
 from tests.test_select import _make_selects
 from tests.test_switch import _make_power_switch, _make_switches
+from tests.conftest import install_pending
 
 
 def _make_auto_switch():
@@ -54,25 +56,25 @@ def _make_breezer_select():
     [
         (
             lambda: _make_entity_with_runtime({"pwr_on": False}),
-            lambda ent, runtime: runtime.set_pending(1, "pwr_on", True),
+            lambda ent, runtime: install_pending(runtime.command_executor, 1, "pwr_on", True),
             lambda ent: ent.hvac_mode,
             HVACMode.HEAT,
         ),
         (
-            lambda: (_make_switches({"online": True, "u_auto": False}, with_runtime=True)[0],),
-            lambda ent, runtime: ent._runtime.set_pending(42, "u_auto", True),
+            lambda: (_make_switches({"online": True, "u_auto": False})[0],),
+            lambda ent, runtime: install_pending(ent._runtime.command_executor, 42, "u_auto", True),
             lambda ent: ent.is_on,
             True,
         ),
         (
-            lambda: (_make_switches({"online": True, "u_night": False}, with_runtime=True)[1],),
-            lambda ent, runtime: ent._runtime.set_pending(42, "u_night", True),
+            lambda: (_make_switches({"online": True, "u_night": False})[1],),
+            lambda ent, runtime: install_pending(ent._runtime.command_executor, 42, "u_night", True),
             lambda ent: ent.is_on,
             True,
         ),
         (
-            lambda: (_make_power_switch({"online": True, "pwr_on": False}, with_runtime=True)[0],),
-            lambda ent, runtime: ent._runtime.set_pending(42, "pwr_on", True),
+            lambda: (_make_power_switch({"online": True, "pwr_on": False})[0],),
+            lambda ent, runtime: install_pending(ent._runtime.command_executor, 42, "pwr_on", True),
             lambda ent: ent.is_on,
             True,
         ),
@@ -203,28 +205,6 @@ async def test_entity_passes_a_factory_to_the_entry_executor():
     assert operation_started is True
 
 
-@pytest.mark.asyncio
-async def test_entity_reuses_one_fallback_executor():
-    ent, _cond, _api = _make_entity()
-
-    async def operation() -> None:
-        return
-
-    await ent._execute_command(
-        operation,
-        pending={"fan_speed": 3},
-        translation_key="command_failed",
-    )
-    first = ent._fallback_command_executor
-    await ent._execute_command(
-        operation,
-        pending={"fan_speed": 5},
-        translation_key="command_failed",
-    )
-
-    assert ent._fallback_command_executor is first
-
-
 def _make_lifecycle_coordinator():
     remove_listener = MagicMock()
     coordinator = MagicMock()
@@ -253,9 +233,9 @@ def _make_lifecycle_coordinator():
     "entity_factory",
     [
         lambda coord, dev: _make_entity()[0],
-        lambda coord, dev: AtmeexFanEntity(coord, MagicMock(), "entry1", dev),
+        lambda coord, dev: AtmeexFanEntity(coord, MagicMock(), "entry1", dev, make_test_runtime(coord)),
         lambda coord, dev: _make_power_switch()[0],
-        lambda coord, dev: AtmeexBreezerSelect(coord, MagicMock(), dev),
+        lambda coord, dev: AtmeexBreezerSelect(coord, MagicMock(), dev, make_test_runtime(coord)),
         lambda coord, dev: AtmeexCO2Sensor(coord, dev, "entry1"),
         lambda coord, dev: AtmeexOnlineSensor(coord, dev, "entry1"),
     ],

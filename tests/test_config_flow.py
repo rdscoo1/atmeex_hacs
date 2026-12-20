@@ -739,3 +739,36 @@ async def test_reconfigure_aborts_when_entry_missing():
 
     assert result["type"] == data_entry_flow.FlowResultType.ABORT
     assert result["reason"] == "reconfigure_failed"
+
+
+@pytest.mark.asyncio
+async def test_reauth_email_account_mismatch_aborts_instead_of_unknown_error(caplog):
+    """A different account must abort the flow, not show an 'unknown' error."""
+    from homeassistant.data_entry_flow import AbortFlow
+
+    flow = _make_reauth_flow()
+    user_input = {CONF_EMAIL: "other@example.com", CONF_PASSWORD: "pwd"}
+
+    with patch(
+        "custom_components.atmeex_cloud.config_flow.async_get_clientsession"
+    ) as get_session, patch(
+        "custom_components.atmeex_cloud.config_flow.AtmeexApi"
+    ) as api_cls, patch.object(
+        flow, "async_set_unique_id", AsyncMock()
+    ), patch.object(
+        flow,
+        "_abort_if_unique_id_mismatch",
+        side_effect=AbortFlow("unique_id_mismatch"),
+    ):
+        get_session.return_value = object()
+        api = api_cls.return_value
+        api.async_init = AsyncMock()
+        api.login = AsyncMock()
+        api.get_devices = AsyncMock(return_value=[])
+
+        await flow.async_step_reauth(entry_data={})
+        with pytest.raises(AbortFlow) as raised:
+            await flow.async_step_reauth_confirm(user_input=user_input)
+
+    assert raised.value.reason == "unique_id_mismatch"
+    assert "Unexpected error" not in caplog.text

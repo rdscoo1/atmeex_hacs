@@ -8,6 +8,7 @@ from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.atmeex_cloud.api import ApiError
 from custom_components.atmeex_cloud.command_executor import AtmeexCommandExecutor
+from tests.conftest import install_pending
 
 
 @pytest.mark.asyncio
@@ -396,7 +397,7 @@ async def test_numeric_device_id_aliases_share_one_serial_queue():
 
     assert started == ["one", "zero-one", "many-zeroes"]
     assert maximum_active == 1
-    assert set(executor.device_locks) == {"1"}
+    assert set(executor._locks) == {"1"}
 
 
 @pytest.mark.asyncio
@@ -415,7 +416,7 @@ async def test_multi_field_generation_survives_field_by_field_confirmation():
     assert executor.get_pending("0001", "pwr_on") is None
     assert executor.get_pending(1, "fan_speed") is not None
     assert executor.confirm(1, "fan_speed", 4) is True
-    assert executor.pending_commands == {}
+    assert executor.has_pending(1) is False
 
 
 @pytest.mark.asyncio
@@ -457,21 +458,20 @@ async def test_confirming_older_field_never_erases_a_newer_generation():
 
 def test_expired_generations_are_removed_from_all_public_pending_views():
     executor = AtmeexCommandExecutor(AsyncMock(), pending_ttl=0)
-    executor.set_pending("01", "pwr_on", True)
-    executor.set_pending(1, "fan_speed", 4)
+    install_pending(executor, "01", "pwr_on", True)
+    install_pending(executor, 1, "fan_speed", 4)
 
     assert executor.value_with_pending("0001", "pwr_on", False) is False
     assert executor.get_pending(1, "fan_speed") is None
-    assert executor.pending_commands == {}
+    assert executor.has_pending(1) is False
 
 
 def test_public_pending_reads_do_not_expose_mutable_internal_values():
     executor = AtmeexCommandExecutor(AsyncMock())
     source = {"stages": [1]}
-    executor.set_pending(1, "from_get", source)
-    executor.set_pending("01", "from_value", {"stages": [2]})
-    executor.set_pending("0001", "from_view", {"stages": [3]})
-    executor.set_pending(1, "scalar", True)
+    install_pending(executor, 1, "from_get", source)
+    install_pending(executor, "01", "from_value", {"stages": [2]})
+    install_pending(executor, 1, "scalar", True)
     source["stages"].append(99)
 
     from_get = executor.get_pending(1, "from_get")
@@ -483,12 +483,8 @@ def test_public_pending_reads_do_not_expose_mutable_internal_values():
     assert from_value == {"stages": [2]}
     from_value["stages"].append(99)
 
-    from_view = executor.pending_commands["1"]["from_view"]
-    from_view.value["stages"].append(99)
-
     assert executor.get_pending(1, "from_get").value == {"stages": [1]}
     assert executor.get_pending(1, "from_value").value == {"stages": [2]}
-    assert executor.get_pending(1, "from_view").value == {"stages": [3]}
     assert executor.get_pending(1, "scalar").value is True
 
 
@@ -628,8 +624,7 @@ async def test_remove_device_cleans_idle_state_through_any_alias():
 
     assert executor.get_pending(1, "pwr_on") is None
     assert executor.get_pending("01", "fan_speed") is None
-    assert "1" not in executor.pending_commands
-    assert "1" not in executor.device_locks
+    assert executor.has_pending(1) is False
 
 
 @pytest.mark.asyncio
@@ -675,221 +670,6 @@ async def test_remove_device_during_command_does_not_create_a_bypass_lock():
     release_first.set()
     await asyncio.gather(first, second)
     assert order == ["first-start", "first-end", "second"]
-
-
-@pytest.mark.asyncio
-async def test_remove_device_retains_a_compatibility_lock_while_it_is_held():
-    second_started = asyncio.Event()
-    executor = AtmeexCommandExecutor(AsyncMock())
-    compatibility_lock = asyncio.Lock()
-    executor.device_locks["1"] = compatibility_lock
-    await compatibility_lock.acquire()
-
-    executor.remove_device("01")
-    command = asyncio.create_task(
-        executor.async_execute(
-            "0001",
-            lambda: second_started.set() or asyncio.sleep(0),
-            pending={"pwr_on": True},
-            translation_key="command_failed",
-        )
-    )
-    await asyncio.sleep(0)
-
-    assert second_started.is_set() is False
-    compatibility_lock.release()
-    await command
-    assert second_started.is_set() is True
-
-
-@pytest.mark.asyncio
-async def test_cancelled_waiter_cannot_drop_a_deferred_compatibility_lock():
-    executor = AtmeexCommandExecutor(AsyncMock())
-    compatibility_lock = asyncio.Lock()
-    executor.device_locks["1"] = compatibility_lock
-    await compatibility_lock.acquire()
-    executor.remove_device("01")
-
-    waiter_factory = MagicMock()
-    waiter = asyncio.create_task(
-        executor.async_execute(
-            "0001",
-            waiter_factory,
-            pending={"pwr_on": True},
-            translation_key="command_failed",
-        )
-    )
-    await asyncio.sleep(0)
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    waiter_factory.assert_not_called()
-
-    third_started = asyncio.Event()
-
-    async def third_operation() -> None:
-        third_started.set()
-
-    third = asyncio.create_task(
-        executor.async_execute(
-            1,
-            third_operation,
-            pending={"pwr_on": False},
-            translation_key="command_failed",
-        )
-    )
-    await asyncio.sleep(0)
-
-    assert third_started.is_set() is False
-    compatibility_lock.release()
-    await third
-    assert third_started.is_set() is True
-
-
-@pytest.mark.asyncio
-async def test_deferred_compatibility_lock_is_cleaned_after_external_release():
-    executor = AtmeexCommandExecutor(AsyncMock())
-    compatibility_lock = asyncio.Lock()
-    executor.device_locks["1"] = compatibility_lock
-    await compatibility_lock.acquire()
-    executor.remove_device("01")
-
-    waiter = asyncio.create_task(
-        executor.async_execute(
-            "0001",
-            MagicMock(),
-            pending={"pwr_on": True},
-            translation_key="command_failed",
-        )
-    )
-    await asyncio.sleep(0)
-    waiter.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-
-    assert "1" in executor.device_locks
-    assert executor._remove_when_idle == {"1"}
-    assert executor._lock_users == {}
-
-    compatibility_lock.release()
-    await asyncio.sleep(0)
-
-    assert "1" not in executor.device_locks
-    assert executor._remove_when_idle == set()
-    assert executor._lock_users == {}
-    assert executor._release_observers == {}
-
-
-@pytest.mark.asyncio
-async def test_release_observer_preserves_a_queued_compatibility_waiter():
-    executor = AtmeexCommandExecutor(AsyncMock())
-    compatibility_lock = asyncio.Lock()
-    executor.device_locks["1"] = compatibility_lock
-    await compatibility_lock.acquire()
-    executor.remove_device(1)
-
-    compatibility_waiter_started = asyncio.Event()
-    release_compatibility_waiter = asyncio.Event()
-
-    async def compatibility_waiter() -> None:
-        async with compatibility_lock:
-            compatibility_waiter_started.set()
-            await release_compatibility_waiter.wait()
-
-    waiter = asyncio.create_task(compatibility_waiter())
-    await asyncio.sleep(0)
-    compatibility_lock.release()
-    await compatibility_waiter_started.wait()
-
-    command_started = asyncio.Event()
-
-    async def operation() -> None:
-        command_started.set()
-
-    command = asyncio.create_task(
-        executor.async_execute(
-            "01",
-            operation,
-            pending={"pwr_on": True},
-            translation_key="command_failed",
-        )
-    )
-    await asyncio.sleep(0)
-    assert command_started.is_set() is False
-
-    release_compatibility_waiter.set()
-    await asyncio.gather(waiter, command)
-    assert command_started.is_set() is True
-    assert "1" not in executor.device_locks
-
-
-@pytest.mark.asyncio
-async def test_remove_during_release_handoff_cannot_bypass_awakened_waiter():
-    executor = AtmeexCommandExecutor(AsyncMock())
-    compatibility_lock = asyncio.Lock()
-    executor.device_locks["1"] = compatibility_lock
-    await compatibility_lock.acquire()
-
-    waiter_started = asyncio.Event()
-    release_waiter = asyncio.Event()
-
-    async def compatibility_waiter() -> None:
-        async with compatibility_lock:
-            waiter_started.set()
-            await release_waiter.wait()
-
-    waiter = asyncio.create_task(compatibility_waiter())
-    await asyncio.sleep(0)
-    compatibility_lock.release()
-    # The awakened waiter has not resumed yet: Lock.locked() is false, but the
-    # handoff still owns the serialization slot.
-    executor.remove_device("01")
-
-    command_started = asyncio.Event()
-
-    async def operation() -> None:
-        command_started.set()
-
-    command = asyncio.create_task(
-        executor.async_execute(
-            "0001",
-            operation,
-            pending={"pwr_on": True},
-            translation_key="command_failed",
-        )
-    )
-    await waiter_started.wait()
-    await asyncio.sleep(0)
-
-    command_was_blocked = command_started.is_set() is False
-    release_waiter.set()
-    await asyncio.gather(waiter, command)
-    assert command_was_blocked is True
-    assert command_started.is_set() is True
-
-
-@pytest.mark.asyncio
-async def test_cancelled_release_handoff_is_cleaned_on_next_loop_turn():
-    executor = AtmeexCommandExecutor(AsyncMock())
-    compatibility_lock = asyncio.Lock()
-    executor.device_locks["1"] = compatibility_lock
-    await compatibility_lock.acquire()
-
-    waiter = asyncio.create_task(compatibility_lock.acquire())
-    await asyncio.sleep(0)
-    compatibility_lock.release()
-    waiter.cancel()
-    executor.remove_device("01")
-
-    assert "1" in executor.device_locks
-    assert executor._remove_when_idle == {"1"}
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    await asyncio.sleep(0)
-
-    assert "1" not in executor.device_locks
-    assert executor._remove_when_idle == set()
-    assert executor._release_observers == {}
 
 
 @pytest.mark.asyncio
@@ -974,7 +754,7 @@ async def test_on_change_failure_never_fails_the_command():
 @pytest.mark.asyncio
 async def test_settled_value_ignores_own_and_newer_generations():
     executor = AtmeexCommandExecutor(AsyncMock())
-    executor.set_pending(1, "pwr_on", True)  # older, still unconfirmed
+    install_pending(executor, 1, "pwr_on", True)  # older, still unconfirmed
     seen: list[object] = []
     release = asyncio.Event()
 
@@ -1000,7 +780,7 @@ async def test_settled_value_ignores_own_and_newer_generations():
 
     assert seen == [True]
     # Outside any operation it is simply the newest pending value.
-    executor.set_pending(1, "fan_speed", 4)
+    install_pending(executor, 1, "fan_speed", 4)
     assert executor.settled_value(1, "fan_speed", 2) == 4
     assert executor.settled_value(1, "hum_stg", 2) == 2
 
@@ -1039,12 +819,76 @@ async def test_is_busy_while_operation_runs_past_pending_expiry():
     )
     await asyncio.sleep(0.05)
 
-    assert executor.has_pending(1) is False
+    # The optimistic value lives while the write is still running.
+    assert executor.has_pending(1) is True
     assert executor.is_busy(1) is True
 
     release.set()
     await task
+    await asyncio.sleep(0.05)
     assert executor.is_busy(1) is False
+
+
+@pytest.mark.asyncio
+async def test_optimistic_value_survives_a_write_slower_than_the_ttl():
+    executor = AtmeexCommandExecutor(AsyncMock(), pending_ttl=0.02)
+    release = asyncio.Event()
+
+    async def slow() -> None:
+        await release.wait()
+
+    task = asyncio.create_task(
+        executor.async_execute(
+            1, slow, pending={"fan_speed": 5}, translation_key="command_failed"
+        )
+    )
+    await asyncio.sleep(0.06)
+
+    assert executor.value_with_pending(1, "fan_speed", 3) == 5
+
+    release.set()
+    await task
+
+
+@pytest.mark.asyncio
+async def test_queued_command_keeps_its_optimistic_value_while_waiting():
+    executor = AtmeexCommandExecutor(AsyncMock(), pending_ttl=0.02)
+    release_first = asyncio.Event()
+
+    async def slow_first() -> None:
+        await release_first.wait()
+
+    first = asyncio.create_task(
+        executor.async_execute(
+            1, slow_first, pending={"fan_speed": 4}, translation_key="command_failed"
+        )
+    )
+    await asyncio.sleep(0)
+    second = asyncio.create_task(
+        executor.async_execute(
+            1, AsyncMock(), pending={"fan_speed": 6}, translation_key="command_failed"
+        )
+    )
+    await asyncio.sleep(0.06)
+
+    assert executor.value_with_pending(1, "fan_speed", 3) == 6
+
+    release_first.set()
+    await asyncio.gather(first, second)
+
+
+@pytest.mark.asyncio
+async def test_pending_ttl_starts_when_the_command_finishes():
+    executor = AtmeexCommandExecutor(AsyncMock(), pending_ttl=0.05)
+
+    await executor.async_execute(
+        1, AsyncMock(), pending={"fan_speed": 5}, translation_key="command_failed"
+    )
+
+    # Unconfirmed (refresh did not report 5): kept for the TTL, then dropped.
+    assert executor.get_pending(1, "fan_speed").value == 5
+    await asyncio.sleep(0.08)
+    assert executor.get_pending(1, "fan_speed") is None
 
 
 @pytest.mark.asyncio

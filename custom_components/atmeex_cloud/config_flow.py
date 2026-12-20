@@ -385,6 +385,8 @@ class AtmeexConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except ApiError as err:
                 status = getattr(err, "status", None)
                 errors["base"] = "invalid_auth" if status in (401, 403) else "cannot_connect"
+            except AbortFlow:
+                raise
             except Exception as err:  # noqa: BLE001
                 _LOGGER.exception(
                     "Unexpected error during Atmeex reauth flow: %s", err

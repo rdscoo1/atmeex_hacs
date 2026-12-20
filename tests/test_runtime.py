@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-import custom_components.atmeex_cloud.command_executor as command_executor_module
 from custom_components.atmeex_cloud.command_executor import (
     AtmeexCommandExecutor,
     PendingCommand,
@@ -56,107 +55,20 @@ def test_runtime_auto_constructs_one_command_executor():
     assert runtime.command_executor is runtime.command_executor
 
 
-def test_runtime_set_get_clear_pending():
-    runtime = _runtime()
-    generation = runtime.set_pending(1, "fan_speed", 7)
-    later_generation = runtime.set_pending(1, "pwr_on", True)
+def test_executor_lock_is_shared_by_canonical_device_aliases():
+    executor = _runtime().command_executor
 
-    assert isinstance(generation, int)
-    assert isinstance(later_generation, int)
-    assert later_generation > generation
-    pending = runtime.get_pending(1, "fan_speed")
-    assert pending is not None and pending.value == 7
+    lock = executor.lock_for(1)
 
-    runtime.clear_pending(1, "fan_speed")
-    assert runtime.get_pending(1, "fan_speed") is None
-
-
-def test_runtime_clear_pending_if_confirmed_matching():
-    runtime = _runtime()
-    runtime.set_pending(1, "pwr_on", True)
-
-    assert runtime.clear_pending_if_confirmed(1, "pwr_on", True) is True
-    assert runtime.get_pending(1, "pwr_on") is None
-
-
-def test_runtime_clear_pending_if_confirmed_stale():
-    runtime = _runtime()
-    runtime.set_pending(1, "fan_speed", 7)
-
-    assert runtime.clear_pending_if_confirmed(1, "fan_speed", 3) is False
-    assert runtime.get_pending(1, "fan_speed") is not None
-
-
-def test_runtime_clear_pending_if_confirmed_expired(monkeypatch):
-    now = 100.0
-    monkeypatch.setattr(command_executor_module.time, "monotonic", lambda: now)
-    runtime = _runtime()
-    runtime.set_pending(1, "fan_speed", 7)
-
-    now = 120.0
-
-    assert runtime.clear_pending_if_confirmed(
-        1,
-        "fan_speed",
-        3,
-        tolerance=5.0,
-    ) is True
-    assert runtime.get_pending(1, "fan_speed") is None
-
-
-def test_device_lock_identity_and_canonical_aliases():
-    runtime = _runtime()
-    lock_a = runtime.get_device_lock(1)
-    lock_b = runtime.get_device_lock("001")
-    lock_c = runtime.get_device_lock(2)
-
-    assert lock_a is lock_b
-    assert lock_a is not lock_c
-    assert isinstance(lock_a, asyncio.Lock)
-
-
-def test_runtime_compatibility_views_do_not_expose_mutable_mappings():
-    runtime = _runtime()
-    runtime.set_pending(1, "fan_speed", {"value": 7})
-    original_lock = runtime.get_device_lock(1)
-
-    pending_view = runtime.pending_commands
-    pending_view["1"].clear()
-    pending_view.clear()
-    lock_view = runtime.device_locks
-    lock_view["1"] = asyncio.Lock()
-    lock_view.clear()
-
-    pending = runtime.get_pending(1, "fan_speed")
-    assert pending is not None
-    assert pending.value == {"value": 7}
-    assert runtime.get_device_lock(1) is original_lock
-
-
-def test_cancel_legacy_generation_preserves_newer_pending_value():
-    runtime = _runtime()
-    older_generation = runtime.set_pending(1, "fan_speed", 3)
-    newer_generation = runtime.set_pending(1, "fan_speed", 5)
-
-    runtime.cancel_legacy_generation(1, older_generation)
-
-    pending = runtime.get_pending(1, "fan_speed")
-    assert pending is not None
-    assert pending.value == 5
-    assert pending.generation == newer_generation
+    assert executor.lock_for("01") is lock
+    assert executor.lock_for(" 0001 ") is lock
+    assert executor.lock_for(2) is not lock
 
 
 def test_runtime_without_refresh_keeps_executor_optional():
     runtime = AtmeexRuntimeData(api=None, coordinator=None, refresh_device=None)
 
     assert runtime.command_executor is None
-    assert runtime.pending_commands == {}
-    assert runtime.device_locks == {}
-    assert runtime.get_pending(1, "fan_speed") is None
-    assert runtime.set_pending(1, "fan_speed", 5) is None
-    assert runtime.clear_pending_if_confirmed(1, "fan_speed", 3) is True
-    with pytest.raises(RuntimeError, match="Command executor is unavailable"):
-        runtime.get_device_lock(1)
 
 
 @pytest.mark.asyncio

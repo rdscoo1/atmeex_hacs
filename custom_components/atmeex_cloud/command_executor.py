@@ -4,8 +4,9 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
+import math
 import time
 from typing import Any
 
@@ -44,12 +45,11 @@ class AtmeexCommandExecutor:
         self._pending_ttl = pending_ttl
         self._on_change = on_change
         self._generation = 0
+        # One lock per device, kept for the entry's lifetime (also after
+        # remove_device): dropping a lock another task may still be waiting on
+        # would let two commands for one device run at once.
         self._locks: dict[str, asyncio.Lock] = {}
         self._lock_users: dict[str, int] = {}
-        self._remove_when_idle: set[str] = set()
-        self._release_observers: dict[
-            str, tuple[asyncio.Lock, bool, object, Callable[[], None]]
-        ] = {}
         # Values are installed before lock acquisition. Per-field stacks let a
         # cancelled newer waiter reveal a still-live owner generation.
         self._pending: dict[str, dict[str, list[PendingCommand]]] = {}
@@ -78,107 +78,37 @@ class AtmeexCommandExecutor:
         self._generation += 1
         return self._generation
 
-    def _lock_for(self, device_id: int | str) -> asyncio.Lock:
-        key = self._device_key(device_id)
-        return self._locks.setdefault(key, asyncio.Lock())
+    def lock_for(self, device_id: int | str) -> asyncio.Lock:
+        """Return the per-device command lock (for work that must not overlap)."""
+        return self._locks.setdefault(self._device_key(device_id), asyncio.Lock())
 
     def _retain_lock(self, key: str) -> asyncio.Lock:
         lock = self._locks.setdefault(key, asyncio.Lock())
         self._lock_users[key] = self._lock_users.get(key, 0) + 1
         return lock
 
-    def _release_lock(self, key: str, lock: asyncio.Lock) -> None:
+    def _release_lock(self, key: str) -> None:
         remaining = self._lock_users[key] - 1
         if remaining:
             self._lock_users[key] = remaining
-            return
-        self._lock_users.pop(key, None)
-        if key in self._remove_when_idle:
-            self._cleanup_removed_lock(key, lock)
-
-    @staticmethod
-    def _lock_has_waiters(lock: asyncio.Lock) -> bool:
-        waiters = getattr(lock, "_waiters", None)
-        return bool(
-            waiters
-            and any(not waiter.cancelled() for waiter in waiters)
-        )
-
-    def _observe_lock_release(self, key: str, lock: asyncio.Lock) -> None:
-        existing = self._release_observers.get(key)
-        if existing is not None and existing[0] is lock:
-            return
-        if existing is not None:
-            self._restore_lock_release(key, existing[0])
-
-        instance_attributes = vars(lock)
-        had_instance_release = "release" in instance_attributes
-        original_instance_release = instance_attributes.get("release")
-        original_release = lock.release
-
-        def observed_release() -> None:
-            original_release()
-            self._schedule_removed_lock_cleanup(key, lock)
-
-        setattr(lock, "release", observed_release)
-        self._release_observers[key] = (
-            lock,
-            had_instance_release,
-            original_instance_release,
-            observed_release,
-        )
-
-    def _schedule_removed_lock_cleanup(
-        self,
-        key: str,
-        lock: asyncio.Lock,
-    ) -> None:
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            self._cleanup_removed_lock(key, lock)
         else:
-            # Let a waiter awakened by Lock.release acquire first. The cleanup
-            # callback then sees either its locked state or tracked executor
-            # reference and preserves serialization.
-            loop.call_soon(self._cleanup_removed_lock, key, lock)
-
-    def _restore_lock_release(self, key: str, lock: asyncio.Lock) -> None:
-        observer = self._release_observers.get(key)
-        if observer is None or observer[0] is not lock:
-            return
-        _, had_instance_release, original_instance_release, callback = observer
-        instance_attributes = vars(lock)
-        if instance_attributes.get("release") is callback:
-            if had_instance_release:
-                instance_attributes["release"] = original_instance_release
-            else:
-                instance_attributes.pop("release", None)
-        self._release_observers.pop(key, None)
-
-    def _cleanup_removed_lock(self, key: str, lock: asyncio.Lock) -> None:
-        if key not in self._remove_when_idle or self._locks.get(key) is not lock:
-            self._restore_lock_release(key, lock)
-            return
-        if (
-            self._lock_users.get(key, 0)
-            or lock.locked()
-            or self._lock_has_waiters(lock)
-        ):
-            self._observe_lock_release(key, lock)
-            return
-        self._restore_lock_release(key, lock)
-        self._locks.pop(key, None)
-        self._remove_when_idle.discard(key)
+            self._lock_users.pop(key, None)
 
     def _install_pending(
         self,
         device_id: int | str,
         generation: int,
         values: Mapping[str, Any],
+        *,
+        expires_at: float = math.inf,
     ) -> None:
+        """Install optimistic values; by default they never expire.
+
+        A command's values must outlive its queue wait, its write and its
+        confirmation, however slow the cloud is: async_execute starts the TTL
+        only when the command finishes (_start_expiry).
+        """
         key = self._device_key(device_id)
-        expires_at = time.monotonic() + self._pending_ttl
         fields = self._pending.setdefault(key, {})
         for attribute, value in values.items():
             fields.setdefault(attribute, []).append(
@@ -190,6 +120,18 @@ class AtmeexCommandExecutor:
             )
         if not fields:
             self._pending.pop(key, None)
+
+    def _start_expiry(self, device_id: int | str, generation: int) -> None:
+        """Start the TTL of one generation's values (no-op once cleared)."""
+        fields = self._pending.get(self._device_key(device_id), {})
+        expires_at = time.monotonic() + self._pending_ttl
+        for stack in fields.values():
+            stack[:] = [
+                replace(item, expires_at=expires_at)
+                if item.generation == generation
+                else item
+                for item in stack
+            ]
 
     def _generation_is_referenced(self, generation: int) -> bool:
         return any(
@@ -357,7 +299,11 @@ class AtmeexCommandExecutor:
         return confirmed if pending is None else pending.value
 
     def remove_device(self, device_id: int | str) -> None:
-        """Clear one device without letting a command bypass its active lock."""
+        """Forget one device's pending values and target trust.
+
+        The lock stays: a command still running or queued for the device keeps
+        serializing against any command that arrives later.
+        """
         key = self._device_key(device_id)
         self._untrusted_targets.discard(key)
         fields = self._pending.pop(key, {})
@@ -366,82 +312,6 @@ class AtmeexCommandExecutor:
         }
         self._executed_generations.difference_update(generations)
         self._confirmation_ready_generations.difference_update(generations)
-
-        lock = self._locks.get(key)
-        if self._lock_users.get(key, 0) or (
-            lock is not None
-            and (lock.locked() or self._lock_has_waiters(lock))
-        ):
-            # Commands arriving after removal must still queue behind the lock
-            # currently protecting an in-flight remote write.
-            self._remove_when_idle.add(key)
-            if lock is not None:
-                self._observe_lock_release(key, lock)
-                if not lock.locked():
-                    # This is the release-to-waiter handoff window. Audit it on
-                    # the next turn so a resumed waiter acquires first, while a
-                    # cancelled waiter cannot leave deferred state behind.
-                    self._schedule_removed_lock_cleanup(key, lock)
-        else:
-            if lock is not None:
-                self._restore_lock_release(key, lock)
-            self._locks.pop(key, None)
-            self._remove_when_idle.discard(key)
-
-    def set_pending(
-        self,
-        device_id: int | str,
-        attribute: str,
-        value: Any,
-    ) -> int:
-        """Install an immediately confirmable temporary legacy value."""
-        generation = self._next_generation()
-        self._install_pending(device_id, generation, {attribute: value})
-        self._executed_generations.add(generation)
-        self._confirmation_ready_generations.add(generation)
-        return generation
-
-    def clear_pending(self, device_id: int | str, attribute: str) -> None:
-        """Clear one field without disturbing other pending fields."""
-        key = self._device_key(device_id)
-        fields = self._pending.get(key)
-        if fields is None:
-            return
-        generations = {item.generation for item in fields.pop(attribute, [])}
-        if not fields:
-            self._pending.pop(key, None)
-        for generation in generations:
-            self._discard_generation_if_unreferenced(generation)
-
-    def cancel_legacy_generation(
-        self,
-        device_id: int | str,
-        generation: int,
-    ) -> None:
-        """Remove only one temporary eager-command generation."""
-        self._clear_generation(device_id, generation)
-
-    @property
-    def pending_commands(self) -> dict[str, dict[str, PendingCommand]]:
-        """Expose the newest-value migration view (do not mutate it)."""
-        self._purge_expired()
-        return {
-            key: {
-                attribute: PendingCommand(
-                    value=deepcopy(stack[-1].value),
-                    generation=stack[-1].generation,
-                    expires_at=stack[-1].expires_at,
-                )
-                for attribute, stack in fields.items()
-                if stack
-            }
-            for key, fields in self._pending.items()
-        }
-
-    @property
-    def device_locks(self) -> dict[str, asyncio.Lock]:
-        """Expose the migration view used by device-removal code."""
-        return self._locks
 
     async def _recover_after_write_failure(self, device_id: int | str) -> None:
         try:
@@ -533,6 +403,8 @@ class AtmeexCommandExecutor:
                 self._clear_generation(key, generation)
                 raise
         finally:
-            self._release_lock(key, lock)
+            # The TTL counts from the end of the command, not from queueing.
+            self._start_expiry(key, generation)
+            self._release_lock(key)
             # Success, failure or cancellation may have retired pending values.
             self._notify()

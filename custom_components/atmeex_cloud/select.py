@@ -34,7 +34,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                     coordinator=coordinator,
                     api=runtime.api,
                     device=dev,
-                    refresh_device_cb=runtime.refresh_device,
                     runtime=runtime,
                 )
             )
@@ -43,7 +42,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 coordinator=coordinator,
                 api=runtime.api,
                 device=dev,
-                refresh_device_cb=runtime.refresh_device,
                 runtime=runtime,
             )
         )
@@ -58,13 +56,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
 
 class _BaseSelect(AtmeexEntityMixin, CoordinatorEntity, SelectEntity):
-    def __init__(self, coordinator, api, device: AtmeexDevice, refresh_device_cb=None, runtime=None):
+    def __init__(self, coordinator, api, device: AtmeexDevice, runtime):
         super().__init__(coordinator)
         self.api = api
         self._device_meta = device
         self._device_id = device.id
         self._attr_has_entity_name = True
-        self._refresh_device_cb = refresh_device_cb
         self._runtime = runtime
 
 
@@ -77,16 +74,9 @@ class AtmeexHumidificationSelect(_BaseSelect):
         coordinator,
         api,
         device: AtmeexDevice,
-        refresh_device_cb=None,
-        runtime=None,
+        runtime,
     ) -> None:
-        super().__init__(
-            coordinator,
-            api,
-            device,
-            refresh_device_cb,
-            runtime,
-        )
+        super().__init__(coordinator, api, device, runtime)
         self._attr_unique_id = f"{device.id}_hum_mode"
 
     @property
@@ -130,10 +120,9 @@ class AtmeexBreezerSelect(_BaseSelect):
         coordinator,
         api,
         device: AtmeexDevice,
-        refresh_device_cb=None,
-        runtime=None,
+        runtime,
     ) -> None:
-        super().__init__(coordinator, api, device, refresh_device_cb, runtime)
+        super().__init__(coordinator, api, device, runtime)
         self._attr_unique_id = f"{device.id}_breezer_mode"
 
     @property

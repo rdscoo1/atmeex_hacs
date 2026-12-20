@@ -20,7 +20,7 @@ from custom_components.atmeex_cloud import AtmeexRuntimeData
 RAW_DEVICE = {"id": 42, "name": "Test Breezer", "model": "X200", "online": True}
 
 
-def _make_switches(state: dict | None = None, *, with_runtime: bool = False):
+def _make_switches(state: dict | None = None):
     dev = AtmeexDevice.from_raw(RAW_DEVICE)
 
     coordinator = SimpleNamespace(
@@ -42,26 +42,22 @@ def _make_switches(state: dict | None = None, *, with_runtime: bool = False):
     api.set_power = AsyncMock()
 
     refresh_cb = AsyncMock()
-    runtime = None
-    if with_runtime:
-        runtime = AtmeexRuntimeData(
-            api=api,
-            coordinator=coordinator,
-            refresh_device=refresh_cb,
-        )
+    runtime = AtmeexRuntimeData(
+        api=api,
+        coordinator=coordinator,
+        refresh_device=refresh_cb,
+    )
 
     auto = AtmeexAutoNannySwitch(
         coordinator=coordinator,
         api=api,
         device=dev,
-        refresh_device_cb=refresh_cb,
         runtime=runtime,
     )
     sleep = AtmeexSleepModeSwitch(
         coordinator=coordinator,
         api=api,
         device=dev,
-        refresh_device_cb=refresh_cb,
         runtime=runtime,
     )
     return auto, sleep, api, refresh_cb
@@ -111,7 +107,7 @@ async def test_sleep_mode_turn_off_calls_api_and_refresh():
 # AtmeexPowerSwitch
 # ---------------------------------------------------------------------------
 
-def _make_power_switch(state: dict | None = None, *, with_runtime: bool = False):
+def _make_power_switch(state: dict | None = None):
     dev = AtmeexDevice.from_raw(RAW_DEVICE)
     coordinator = SimpleNamespace(
         data={
@@ -128,18 +124,15 @@ def _make_power_switch(state: dict | None = None, *, with_runtime: bool = False)
     api.set_sleep_mode = AsyncMock()
     api.set_breezer_mode = AsyncMock()
     refresh_cb = AsyncMock()
-    runtime = None
-    if with_runtime:
-        runtime = AtmeexRuntimeData(
-            api=api,
-            coordinator=coordinator,
-            refresh_device=refresh_cb,
-        )
+    runtime = AtmeexRuntimeData(
+        api=api,
+        coordinator=coordinator,
+        refresh_device=refresh_cb,
+    )
     switch = AtmeexPowerSwitch(
         coordinator=coordinator,
         api=api,
         device=dev,
-        refresh_device_cb=refresh_cb,
         runtime=runtime,
     )
     return switch, api, refresh_cb
@@ -196,9 +189,9 @@ async def test_switches_publish_pending_through_executor(
     kind, method, field, expected
 ):
     if kind == "power":
-        entity, _api, refresh = _make_power_switch(with_runtime=True)
+        entity, _api, refresh = _make_power_switch()
     else:
-        auto, sleep, _api, refresh = _make_switches(with_runtime=True)
+        auto, sleep, _api, refresh = _make_switches()
         entity = auto if kind == "auto" else sleep
 
     await getattr(entity, method)()
@@ -211,9 +204,9 @@ async def test_switches_publish_pending_through_executor(
 
 def _switch_case(kind: str):
     if kind == "power":
-        entity, api, refresh = _make_power_switch(with_runtime=True)
+        entity, api, refresh = _make_power_switch()
         return entity, api, refresh
-    auto, sleep, api, refresh = _make_switches(with_runtime=True)
+    auto, sleep, api, refresh = _make_switches()
     return (auto if kind == "auto" else sleep), api, refresh
 
 
@@ -258,7 +251,7 @@ async def test_switch_api_error_is_translated_and_clears_pending(
     assert raised.value.translation_placeholders == {"action": action}
     assert raised.value.__cause__ is error
     refresh.assert_awaited_once_with(42)
-    assert entity._runtime.get_pending(42, field) is None
+    assert entity._runtime.command_executor.get_pending(42, field) is None
 
 
 @pytest.mark.asyncio
@@ -293,4 +286,4 @@ async def test_switch_cancellation_recovers_and_clears_pending(
             await task
 
     refresh.assert_awaited_once_with(42)
-    assert entity._runtime.get_pending(42, field) is None
+    assert entity._runtime.command_executor.get_pending(42, field) is None

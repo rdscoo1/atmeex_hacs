@@ -16,6 +16,7 @@ from custom_components.atmeex_cloud.diagnostics import (
     async_get_config_entry_diagnostics,
 )
 from custom_components.atmeex_cloud.privacy import anonymous_device_label
+from tests.conftest import coordinator_entry_kwargs
 
 
 def test_anonymous_device_label_is_stable_and_non_reversible():
@@ -43,7 +44,11 @@ async def test_config_entry_diagnostics_omit_every_private_sentinel(hass):
         return {"devices": [], "device_map": {}, "states": {}}
 
     coordinator = DataUpdateCoordinator(
-        hass, logging.getLogger(__name__), name="t", update_method=_update
+        hass,
+        logging.getLogger(__name__),
+        name="t",
+        update_method=_update,
+        **coordinator_entry_kwargs(),
     )
     coordinator.data = {
         "devices": [{"id": 1, "name": "PRIVATE_DEVICE_NAME"}],
