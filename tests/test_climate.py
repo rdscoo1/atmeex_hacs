@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, MagicMock, call
 
 from homeassistant.components.climate import ClimateEntityFeature, HVACMode
 from homeassistant.components.climate.const import PRESET_BOOST, PRESET_NONE, PRESET_SLEEP
-from homeassistant.const import ATTR_TEMPERATURE
+from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from typing import Any
 
@@ -18,14 +18,15 @@ import custom_components.atmeex_cloud.climate as climate_module
 from custom_components.atmeex_cloud.climate import (
     AtmeexClimateEntity,
     PRESET_AUTO,
-    quantize_humidity,
     HUM_ALLOWED,
     BREEZER_SWING_MODES,
 )
-from custom_components.atmeex_cloud.helpers import humidity_to_stage
+from custom_components.atmeex_cloud.helpers import humidity_to_stage, quantize_humidity
 from custom_components.atmeex_cloud.const import DOMAIN, BREEZER_MODES
 from custom_components.atmeex_cloud.api import AtmeexDevice
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from tests.conftest import install_pending
+from tests.conftest import make_test_runtime
 
 
 def test_quantize_humidity():
@@ -95,9 +96,7 @@ def _make_entity(overrides: dict[str, Any] | None = None):
         api=api,
         entry_id=entry_id,
         device=dev,
-        # refresh_device_cb в этих тестах не нужен
-        refresh_device_cb=None,
-        runtime=None,
+        runtime=make_test_runtime(coordinator, api),
     )
 
     return ent, cond, api
@@ -111,7 +110,6 @@ def _make_entity_with_runtime(overrides: dict[str, Any] | None = None):
         refresh_device=AsyncMock(),
     )
     ent._runtime = runtime
-    ent._refresh_device_cb = runtime.refresh_device
     return ent, cond, api, runtime
 
 
@@ -154,8 +152,8 @@ def test_climate_basic_properties():
     # pwr_on=True, u_temp_room=225 (valid), damp_pos=2 → HEAT
     assert ent.hvac_mode == HVACMode.HEAT
 
-    assert ent.current_temperature == pytest.approx(21.5)
-    assert ent.target_temperature == pytest.approx(22.5)
+    assert ent.native_current_temperature == pytest.approx(21.5)
+    assert ent.native_target_temperature == pytest.approx(22.5)
     assert ent.precision == 0.5
 
     assert ent.current_humidity == 45
@@ -186,15 +184,15 @@ def test_climate_no_humidifier():
 def test_climate_target_temp_fallbacks():
     # нет цели → None (no fake target from current_temperature)
     ent, cond, api = _make_entity({"u_temp_room": None})
-    assert ent.target_temperature is None
+    assert ent.native_target_temperature is None
 
     # нет ни цели, ни текущей — тоже None
     ent2, cond2, api2 = _make_entity({"u_temp_room": None, "temp_room": None})
-    assert ent2.target_temperature is None
+    assert ent2.native_target_temperature is None
 
     # sentinel value out of range → None
     ent3, cond3, api3 = _make_entity({"u_temp_room": -1000})
-    assert ent3.target_temperature is None
+    assert ent3.native_target_temperature is None
 
 
 def test_climate_fan_mode_invalid():
@@ -220,7 +218,6 @@ async def test_async_set_hvac_mode_calls_expected_api(
     hvac_mode, initial_pwr_on, expected_call
 ):
     ent, cond, api = _make_entity({"pwr_on": initial_pwr_on})
-    ent._refresh = AsyncMock()
 
     await ent.async_set_hvac_mode(hvac_mode)
 
@@ -232,7 +229,7 @@ async def test_async_set_hvac_mode_calls_expected_api(
         api.set_heater_off.assert_awaited_once_with(1)
         api.set_power.assert_awaited_once_with(1, True)
         api.set_power_and_heat.assert_not_awaited()
-    ent._refresh.assert_awaited_once()
+    ent._runtime.refresh_device.assert_awaited_once()
 
 
 
@@ -242,14 +239,13 @@ async def test_async_set_hvac_mode_calls_expected_api(
 async def test_async_set_temperature_turns_on_if_needed():
     # кондишн с выключенным устройством
     ent, cond, api = _make_entity({"pwr_on": False})
-    ent._refresh = AsyncMock()
 
     await ent.async_set_temperature(**{ATTR_TEMPERATURE: 23.0})
 
     api.set_power.assert_awaited_once_with(1, True)
     api.set_target_temperature.assert_awaited_once_with(1, 23.0)
     api.set_power_and_heat.assert_not_awaited()
-    ent._refresh.assert_awaited_once()
+    ent._runtime.refresh_device.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -260,7 +256,6 @@ async def test_set_temperature_on_off_device_tracks_pwr_on_pending():
     and the refresh can show the device as OFF — breaking optimistic UI state.
     """
     ent, cond, api, runtime = _make_entity_with_runtime({"pwr_on": False})
-    ent._refresh_device_cb = AsyncMock()
 
     await ent.async_set_temperature(**{ATTR_TEMPERATURE: 22.0})
 
@@ -301,7 +296,6 @@ def test_device_info_reflects_name_updates():
 @pytest.mark.asyncio
 async def test_async_set_temperature_rejects_missing_value():
     ent, cond, api = _make_entity()
-    ent._refresh = AsyncMock()
 
     with pytest.raises(ServiceValidationError) as raised:
         await ent.async_set_temperature()
@@ -310,25 +304,23 @@ async def test_async_set_temperature_rejects_missing_value():
     assert raised.value.translation_placeholders["field"] == "temperature"
     api.set_power_and_heat.assert_not_awaited()
     api.set_target_temperature.assert_not_awaited()
-    ent._refresh.assert_not_awaited()
+    ent._runtime.refresh_device.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_async_set_humidity_quantizes_and_calls_api():
     ent, cond, api = _make_entity()
-    ent._refresh = AsyncMock()
 
     await ent.async_set_humidity(50)
 
     # 50 → ближайшее 66 → индекс 2
     api.set_humid_stage.assert_awaited_once_with(1, 2)
-    ent._refresh.assert_awaited_once()
+    ent._runtime.refresh_device.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_async_set_humidity_no_humidifier_is_unsupported():
     ent, cond, api = _make_entity()
-    ent._refresh = AsyncMock()
     # убираем признак увлажнителя
     cond.pop("hum_stg", None)
     ent.coordinator.data["states"]["1"] = cond
@@ -338,46 +330,44 @@ async def test_async_set_humidity_no_humidifier_is_unsupported():
 
     assert raised.value.translation_key == "unsupported_device_feature"
     api.set_humid_stage.assert_not_awaited()
-    ent._refresh.assert_not_awaited()
+    ent._runtime.refresh_device.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_async_set_fan_mode_valid_and_invalid():
     ent, cond, api = _make_entity()
-    ent._refresh = AsyncMock()
 
     await ent.async_set_fan_mode("4")
     api.set_fan_speed.assert_awaited_once_with(1, 4)
-    ent._refresh.assert_awaited_once()
+    ent._runtime.refresh_device.assert_awaited_once()
 
     api.set_fan_speed.reset_mock()
-    ent._refresh.reset_mock()
+    ent._runtime.refresh_device.reset_mock()
 
     with pytest.raises(ServiceValidationError) as raised:
         await ent.async_set_fan_mode("invalid")
     assert raised.value.translation_key == "invalid_command_value"
     api.set_fan_speed.assert_not_awaited()
-    ent._refresh.assert_not_awaited()
+    ent._runtime.refresh_device.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_async_set_swing_mode_valid_and_invalid():
     ent, cond, api = _make_entity()
-    ent._refresh = AsyncMock()
 
     mode = BREEZER_SWING_MODES[1]
     await ent.async_set_swing_mode(mode)
     api.set_breezer_mode.assert_awaited_once_with(1, 1)
-    ent._refresh.assert_awaited_once()
+    ent._runtime.refresh_device.assert_awaited_once()
 
     api.set_breezer_mode.reset_mock()
-    ent._refresh.reset_mock()
+    ent._runtime.refresh_device.reset_mock()
 
     with pytest.raises(ServiceValidationError) as raised:
         await ent.async_set_swing_mode("неизвестный режим")
     assert raised.value.translation_key == "invalid_command_value"
     api.set_breezer_mode.assert_not_awaited()
-    ent._refresh.assert_not_awaited()
+    ent._runtime.refresh_device.assert_not_awaited()
 
 
 
@@ -385,12 +375,12 @@ def test_climate_hvac_mode_clears_expired_pending(monkeypatch):
     now = 100.0
     monkeypatch.setattr(command_executor_module.time, "monotonic", lambda: now)
     ent, cond, api, runtime = _make_entity_with_runtime({"pwr_on": False})
-    runtime.set_pending(1, "pwr_on", True)
+    install_pending(runtime.command_executor, 1, "pwr_on", True)
 
     now = 120.0
 
     assert ent.hvac_mode == HVACMode.OFF
-    assert runtime.get_pending(1, "pwr_on") is None
+    assert runtime.command_executor.get_pending(1, "pwr_on") is None
 
 
 def test_climate_hvac_mode_uses_entry_executor():
@@ -408,12 +398,12 @@ def test_climate_hvac_mode_uses_entry_executor():
 
 def test_climate_fan_mode_uses_and_clears_pending():
     ent, cond, api, runtime = _make_entity_with_runtime({"fan_speed": 3})
-    runtime.set_pending(1, "fan_speed", 5)
+    install_pending(runtime.command_executor, 1, "fan_speed", 5)
 
     assert ent.fan_mode == "5"
     cond["fan_speed"] = 5
     assert ent.fan_mode == "5"
-    assert runtime.get_pending(1, "fan_speed") is None
+    assert runtime.command_executor.get_pending(1, "fan_speed") is None
 
 
 
@@ -670,7 +660,7 @@ async def test_set_hvac_mode_heat_from_on_calls_set_target_temperature():
     api.set_target_temperature.assert_awaited_once_with(1, 22.0)
     api.set_power_and_heat.assert_not_awaited()
     # u_temp_room pending must still be recorded so hvac_mode shows HEAT
-    pending = runtime.get_pending(1, "u_temp_room")
+    pending = runtime.command_executor.get_pending(1, "u_temp_room")
     assert pending is not None and pending.value == 220
 
 
@@ -690,7 +680,7 @@ def test_resolve_heat_target_priority(u_temp_room, last_heat_temp, expected):
 
 def test_remember_confirmed_heat_target_updates_last_heat_temp():
     ent, _, _ = _make_entity({"u_temp_room": 235})
-    _ = ent.target_temperature
+    _ = ent.native_target_temperature
     assert ent._last_heat_temp is None
 
     ent._remember_confirmed_heat_target()
@@ -739,7 +729,7 @@ def test_target_temperature_property_is_pure_and_hook_records_target():
         {"pwr_on": True, "u_temp_room": 225}
     )
 
-    assert ent.target_temperature == 22.5
+    assert ent.native_target_temperature == 22.5
     assert ent._last_heat_temp is None
 
     ent._remember_confirmed_heat_target()
@@ -803,8 +793,8 @@ async def test_temperature_pending_map_includes_power_when_already_on():
 
     api.set_power.assert_awaited_once_with(1, True)
     api.set_target_temperature.assert_awaited_once_with(1, 23.0)
-    assert runtime.get_pending(1, "pwr_on").value is True
-    assert runtime.get_pending(1, "u_temp_room").value == 230
+    assert runtime.command_executor.get_pending(1, "pwr_on").value is True
+    assert runtime.command_executor.get_pending(1, "u_temp_room").value == 230
 
 
 @pytest.mark.asyncio
@@ -828,16 +818,16 @@ async def test_queued_temperature_succeeds_after_owner_power_write_failure():
         ent.async_set_temperature(**{ATTR_TEMPERATURE: 20.0})
     )
     await first_write_started.wait()
-    first_generation = runtime.get_pending(1, "pwr_on").generation
+    first_generation = runtime.command_executor.get_pending(1, "pwr_on").generation
     second = asyncio.create_task(
         ent.async_set_temperature(**{ATTR_TEMPERATURE: 23.0})
     )
     for _ in range(10):
         await asyncio.sleep(0)
-        if runtime.get_pending(1, "pwr_on").generation != first_generation:
+        if runtime.command_executor.get_pending(1, "pwr_on").generation != first_generation:
             break
 
-    assert runtime.get_pending(1, "pwr_on").generation != first_generation
+    assert runtime.command_executor.get_pending(1, "pwr_on").generation != first_generation
     release_first_write.set()
     with pytest.raises(HomeAssistantError):
         await first
@@ -894,7 +884,7 @@ async def test_climate_power_on_action_survives_stale_confirmation_after_off(
     queued = asyncio.create_task(next_action(ent))
     await asyncio.sleep(0)
 
-    assert runtime.get_pending(1, "pwr_on").value is True
+    assert runtime.command_executor.get_pending(1, "pwr_on").value is True
     release_first_confirmation.set()
     await asyncio.gather(turn_off, queued)
 
@@ -935,7 +925,7 @@ async def test_temperature_avoids_compound_write_after_stale_power_on_confirmati
     )
     await asyncio.sleep(0)
 
-    assert runtime.get_pending(1, "pwr_on").value is True
+    assert runtime.command_executor.get_pending(1, "pwr_on").value is True
     release_first_confirmation.set()
     await asyncio.gather(first, queued)
 
@@ -981,8 +971,8 @@ async def test_climate_partial_second_write_failure_recovers_and_clears_pending(
     runtime.refresh_device.assert_awaited_once_with(1)
     assert raised.value.translation_key == "command_failed"
     assert raised.value.__cause__ is api_error
-    assert runtime.get_pending(1, "pwr_on") is None
-    assert runtime.get_pending(1, pending_field) is None
+    assert runtime.command_executor.get_pending(1, "pwr_on") is None
+    assert runtime.command_executor.get_pending(1, pending_field) is None
 
 
 @pytest.mark.asyncio
@@ -1001,8 +991,8 @@ async def test_climate_partial_second_write_cancellation_recovers_and_clears_pen
     )
     await target_write_started.wait()
 
-    assert runtime.get_pending(1, "pwr_on").value is True
-    assert runtime.get_pending(1, "u_temp_room").value == 230
+    assert runtime.command_executor.get_pending(1, "pwr_on").value is True
+    assert runtime.command_executor.get_pending(1, "u_temp_room").value == 230
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
@@ -1010,8 +1000,8 @@ async def test_climate_partial_second_write_cancellation_recovers_and_clears_pen
     api.set_power.assert_awaited_once_with(1, True)
     api.set_target_temperature.assert_awaited_once_with(1, 23.0)
     runtime.refresh_device.assert_awaited_once_with(1)
-    assert runtime.get_pending(1, "pwr_on") is None
-    assert runtime.get_pending(1, "u_temp_room") is None
+    assert runtime.command_executor.get_pending(1, "pwr_on") is None
+    assert runtime.command_executor.get_pending(1, "u_temp_room") is None
 
 
 @pytest.mark.asyncio
@@ -1215,9 +1205,9 @@ async def test_preset_second_write_cancellation_keeps_local_state_uncommitted():
     assert ent._saved_fan_mode is None
     assert ent._is_boost is False
     assert ent._local_preset is None
-    assert runtime.get_pending(1, "u_night") is None
-    assert runtime.get_pending(1, "u_auto") is None
-    assert runtime.get_pending(1, "local_preset") is None
+    assert runtime.command_executor.get_pending(1, "u_night") is None
+    assert runtime.command_executor.get_pending(1, "u_auto") is None
+    assert runtime.command_executor.get_pending(1, "local_preset") is None
 
 
 class _BadPresetString:
@@ -1422,7 +1412,7 @@ async def test_sleep_reentry_keeps_restore_speed_after_pending_ttl_expires(
 
     now = 120.0
     cond["u_night"] = False
-    assert runtime.get_pending(1, "fan_speed") is None
+    assert runtime.command_executor.get_pending(1, "fan_speed") is None
     await ent.async_set_preset_mode(PRESET_SLEEP)
 
     api.set_fan_speed.assert_has_awaits([call(1, 4), call(1, 2)])
@@ -1459,10 +1449,13 @@ async def test_restore_intent_survives_ttl_expiry_during_failed_confirmation(
     exit_task = asyncio.create_task(ent.async_set_preset_mode(PRESET_NONE))
     await confirmation_started.wait()
 
-    now = 120.0
-    assert runtime.get_pending(1, "fan_speed") is None
+    # The optimistic value lives while the command runs; its TTL starts when
+    # the command finishes.
+    assert runtime.command_executor.get_pending(1, "fan_speed") is not None
     release_confirmation.set()
     await exit_task
+    now = 120.0
+    assert runtime.command_executor.get_pending(1, "fan_speed") is None
 
     cond["u_night"] = False
     await ent.async_set_preset_mode(PRESET_SLEEP)
@@ -1531,7 +1524,7 @@ async def test_manual_fan_intent_supersedes_old_restore_after_failed_confirmatio
 
     await ent.async_set_fan_mode("5")
     now = 120.0
-    assert runtime.get_pending(1, "fan_speed") is None
+    assert runtime.command_executor.get_pending(1, "fan_speed") is None
     await ent.async_set_preset_mode(PRESET_SLEEP)
     await ent.async_set_preset_mode(PRESET_NONE)
 
@@ -1665,11 +1658,11 @@ def test_climate_swing_mode_matches_select_for_supply_valve():
 
 def test_climate_targets_show_pending_command_values():
     ent, _cond, _api, runtime = _make_entity_with_runtime()
-    runtime.set_pending(1, "u_temp_room", 240)
-    runtime.set_pending(1, "damp_pos", 1)
-    runtime.set_pending(1, "hum_stg", 3)
+    install_pending(runtime.command_executor, 1, "u_temp_room", 240)
+    install_pending(runtime.command_executor, 1, "damp_pos", 1)
+    install_pending(runtime.command_executor, 1, "hum_stg", 3)
 
-    assert ent.target_temperature == 24.0
+    assert ent.native_target_temperature == 24.0
     assert ent.swing_mode == "recirculation"
     assert ent.target_humidity == HUM_ALLOWED[3]
     # Pending recirculation also drives HEAT -> FAN_ONLY without waiting.
@@ -1759,3 +1752,31 @@ async def test_command_after_failed_write_sends_every_field():
 
     # Stored targets may be stale after a failure: power is asserted again.
     api.set_power.assert_awaited_once_with(1, True)
+
+
+def _ha_has_native_climate_temperatures() -> bool:
+    from homeassistant.components.climate import ClimateEntity
+
+    return hasattr(ClimateEntity, "native_temperature_unit")
+
+
+def test_climate_reports_native_temperatures_in_celsius():
+    ent, _cond, _api = _make_entity({"temp_room": 215, "u_temp_room": 225})
+
+    assert ent.native_current_temperature == pytest.approx(21.5)
+    assert ent.native_target_temperature == pytest.approx(22.5)
+    unit = (
+        ent.native_temperature_unit
+        if _ha_has_native_climate_temperatures()
+        else ent.temperature_unit
+    )
+    assert unit == UnitOfTemperature.CELSIUS
+
+
+def test_climate_provides_no_deprecated_temperature_members():
+    """HA 2027.11 drops these names; providing them logs a warning today."""
+    if not _ha_has_native_climate_temperatures():
+        pytest.skip("this Home Assistant has no native_* climate temperatures")
+
+    for name in ("_attr_temperature_unit", "current_temperature", "target_temperature"):
+        assert name not in vars(AtmeexClimateEntity), name

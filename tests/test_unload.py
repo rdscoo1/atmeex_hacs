@@ -9,6 +9,7 @@ import custom_components.atmeex_cloud as atmeex_init
 from custom_components.atmeex_cloud.api import AtmeexDevice
 from custom_components.atmeex_cloud.const import DOMAIN, PLATFORMS
 from custom_components.atmeex_cloud.runtime import AtmeexRuntimeData
+from tests.conftest import install_pending
 
 
 def _loaded_runtime(*, unload_result=True, unload_error=None):
@@ -444,20 +445,16 @@ async def test_successful_platform_unload_clears_runtime_if_cleanup_raises(
 
 
 async def test_async_remove_config_entry_device_drops_per_device_state():
-    """Device removal must evict per-device locks and pending commands.
-
-    Without this cleanup, runtime.device_locks / runtime.pending_commands grow
-    unboundedly across add/remove cycles for the lifetime of the loaded entry.
-    """
+    """Device removal drops the device's pending values and target trust."""
     runtime = AtmeexRuntimeData(
         api=None,
         coordinator=None,
         refresh_device=AsyncMock(),
     )
-    runtime.get_device_lock("42")
-    runtime.get_device_lock("99")
-    runtime.set_pending("42", "pwr_on", True)
-    runtime.set_pending("99", "pwr_on", False)
+    executor = runtime.command_executor
+    install_pending(executor, "42", "pwr_on", True)
+    install_pending(executor, "99", "pwr_on", False)
+    executor._untrusted_targets.add("42")
 
     entry = SimpleNamespace(runtime_data=runtime)
     device_entry = SimpleNamespace(identifiers={(DOMAIN, "42"), ("other_domain", "ignored")})
@@ -467,11 +464,10 @@ async def test_async_remove_config_entry_device_drops_per_device_state():
     )
 
     assert result is True
-    assert "42" not in runtime.device_locks
-    assert "42" not in runtime.pending_commands
+    assert executor.get_pending("42", "pwr_on") is None
+    assert executor.targets_untrusted("42") is False
     # Other devices and unrelated identifiers are untouched.
-    assert "99" in runtime.device_locks
-    assert "99" in runtime.pending_commands
+    assert executor.get_pending("99", "pwr_on").value is False
 
 async def test_async_remove_config_entry_device_handles_missing_runtime():
     """Removal must not crash when runtime_data is unset (e.g. failed setup).
@@ -501,20 +497,20 @@ async def test_async_remove_config_entry_device_unknown_device_is_noop():
         hass=SimpleNamespace(), config_entry=entry, device_entry=device_entry
     )
     assert result is True
-    assert runtime.device_locks == {}
-    assert runtime.pending_commands == {}
+    assert runtime.command_executor.has_pending("never_seen") is False
 
 
-async def test_async_remove_config_entry_device_uses_canonical_executor_cleanup():
-    """Removal must preserve a held compatibility lock until it is released."""
+async def test_async_remove_config_entry_device_keeps_a_held_lock_serializing():
+    """Removal never drops a lock that a running command still holds."""
     runtime = AtmeexRuntimeData(
         api=None,
         coordinator=None,
         refresh_device=AsyncMock(),
     )
-    lock = runtime.get_device_lock("0042")
+    executor = runtime.command_executor
+    lock = executor.lock_for("0042")
     await lock.acquire()
-    runtime.set_pending(42, "pwr_on", True)
+    install_pending(executor, 42, "pwr_on", True)
     entry = SimpleNamespace(runtime_data=runtime)
     device_entry = SimpleNamespace(identifiers={(DOMAIN, "42")})
 
@@ -524,9 +520,6 @@ async def test_async_remove_config_entry_device_uses_canonical_executor_cleanup(
         device_entry=device_entry,
     ) is True
 
-    assert runtime.get_pending(42, "pwr_on") is None
-    assert runtime.get_device_lock(42) is lock
+    assert executor.get_pending(42, "pwr_on") is None
+    assert executor.lock_for(42) is lock
     lock.release()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    assert runtime.device_locks == {}

@@ -11,7 +11,6 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
-    CONCENTRATION_PARTS_PER_MILLION,
     PERCENTAGE,
     UnitOfTemperature,
 )
@@ -21,6 +20,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import AtmeexRuntimeData
 from .api import AtmeexDevice
+from .compat import PARTS_PER_MILLION
 from .const import DOMAIN, CONF_ENABLE_CO2, DEFAULT_ENABLE_CO2
 from .diagnostics import get_diagnostics_snapshot
 from .entity_base import AtmeexEntityMixin, setup_dynamic_device_entities
@@ -42,7 +42,7 @@ _DEVICE_SENSOR_SPECS: tuple[_SensorSpec, ...] = (
         key="co2_ppm",
         unique_suffix="co2",
         device_class=SensorDeviceClass.CO2,
-        unit=CONCENTRATION_PARTS_PER_MILLION,
+        unit=PARTS_PER_MILLION,
         translation_key="co2",
     ),
     _SensorSpec(

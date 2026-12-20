@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import math
-from typing import Any, Awaitable, Callable
+from typing import Any
 
 from .helpers import fan_speed_to_percent, percent_to_fan_speed
 from . import AtmeexRuntimeData
@@ -39,7 +39,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
                 api=api,
                 entry_id=entry.entry_id,
                 device=dev,
-                refresh_device_cb=runtime.refresh_device,
                 runtime=runtime,
             )
         ]
@@ -73,15 +72,13 @@ class AtmeexFanEntity(AtmeexEntityMixin, CoordinatorEntity, FanEntity):
         api,
         entry_id: str | None,
         device: AtmeexDevice,
-        refresh_device_cb: Callable[[int | str], Awaitable[None]] | None = None,
-        runtime: AtmeexRuntimeData | None = None,
+        runtime: AtmeexRuntimeData,
     ) -> None:
         super().__init__(coordinator)
         self.api = api
         self._entry_id = entry_id
         self._device_meta = device
         self._device_id = device.id
-        self._refresh_device_cb = refresh_device_cb
         self._runtime = runtime
         self._attr_unique_id = f"{device.id}_fan"
 

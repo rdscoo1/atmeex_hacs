@@ -6,7 +6,23 @@ from collections.abc import Callable, Coroutine
 import inspect
 from typing import Any, TypeVar
 
+from homeassistant.components.climate import ClimateEntity
 from homeassistant.core import HomeAssistant
+
+try:  # Home Assistant 2026.x+; CONCENTRATION_PARTS_PER_MILLION goes in 2027.8
+    from homeassistant.const import UnitOfRatio
+
+    PARTS_PER_MILLION: str = UnitOfRatio.PARTS_PER_MILLION
+except ImportError:  # older Home Assistant
+    from homeassistant.const import CONCENTRATION_PARTS_PER_MILLION
+
+    PARTS_PER_MILLION = CONCENTRATION_PARTS_PER_MILLION
+
+# Newer Home Assistant renamed the climate temperature members to native_*
+# (old names stop working in 2027.11); older releases only know the old names.
+HAS_NATIVE_CLIMATE_TEMPERATURES: bool = hasattr(
+    ClimateEntity, "native_temperature_unit"
+)
 
 _T = TypeVar("_T")
 

@@ -129,7 +129,7 @@ def test_settings_delta_uses_accepted_power_before_fan_speed(
     original_settings = dict(settings)
     original_state = dict(current_state)
 
-    state_delta, device_delta = normalize_settings_delta(settings, current_state)
+    state_delta, device_delta = normalize_settings_delta(settings, current_state, condition={})
 
     assert settings == original_settings
     assert current_state == original_state
@@ -158,7 +158,7 @@ def test_settings_delta_isolates_invalid_fields_and_keeps_valid_siblings():
     }
     current_state = {"pwr_on": True, "fan_speed": 4}
 
-    state_delta, device_delta = normalize_settings_delta(settings, current_state)
+    state_delta, device_delta = normalize_settings_delta(settings, current_state, condition={})
 
     assert state_delta == {"u_temp_room": 215, "u_night": False, "online": True}
     assert device_delta == {
@@ -169,11 +169,67 @@ def test_settings_delta_isolates_invalid_fields_and_keeps_valid_siblings():
 
 def test_settings_delta_ignores_bad_fan_speed_instead_of_defaulting_to_minimum():
     state_delta, device_delta = normalize_settings_delta(
-        {"u_fan_speed": "not-a-speed"}, {"pwr_on": True}
+        {"u_fan_speed": "not-a-speed"}, {"pwr_on": True}, condition={}
     )
 
     assert state_delta == {"online": True}
     assert device_delta == {"online": True}
+
+
+def test_settings_delta_never_overrides_reported_condition():
+    """A target (settings) must not replace what the device reports.
+
+    The poll derives these state fields from condition first; a settings push
+    applies the same rule, so the UI never shows an unacknowledged target as
+    the device's actual state.
+    """
+    condition = {
+        "pwr_on": 0,
+        "fan_speed": 2,
+        "damp_pos": 0,
+        "hum_stg": 0,
+        "u_temp_room": 180,
+        "u_auto": 0,
+        "u_night": 0,
+    }
+    settings = {
+        "u_pwr_on": 1,
+        "u_fan_speed": 4,
+        "u_damp_pos": 2,
+        "u_hum_stg": 3,
+        "u_temp_room": 215,
+        "u_auto": 1,
+        "u_night": 1,
+    }
+
+    state_delta, device_delta = normalize_settings_delta(
+        settings, {"pwr_on": False, "fan_speed": 3}, condition=condition
+    )
+
+    assert state_delta == {"u_fan_speed": 5, "online": True}
+    assert device_delta == {
+        "settings": {
+            "u_pwr_on": True,
+            "u_fan_speed": 4,
+            "u_damp_pos": 2,
+            "u_hum_stg": 3,
+            "u_temp_room": 215,
+            "u_auto": True,
+            "u_night": True,
+        },
+        "online": True,
+    }
+
+
+def test_settings_fan_target_shown_when_device_reports_zero_while_on():
+    """Mirror of the poll quirk: condition fan_speed 0 while on uses the target."""
+    state_delta, _ = normalize_settings_delta(
+        {"u_fan_speed": 4},
+        {"pwr_on": True, "fan_speed": 1},
+        condition={"pwr_on": 1, "fan_speed": 0},
+    )
+
+    assert state_delta["fan_speed"] == 5
 
 
 def test_normalize_device_state_basic():

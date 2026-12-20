@@ -37,7 +37,6 @@ from .const import (
     EVENT_DEVICE_UPDATED,
     WS_LOGBOOK_MIN_INTERVAL_SEC,
     CONF_AUTH_METHOD,
-    CONF_PHONE,
     AUTH_METHOD_EMAIL,
     AUTH_METHOD_PHONE,
 )
@@ -315,7 +314,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             or runtime_data.command_executor is None
         ):
             return
-        async with runtime_data.get_device_lock(device_id):
+        async with runtime_data.command_executor.lock_for(device_id):
             if runtime_data.stopping:
                 return
             inventory_success_before = coordinator.last_inventory_success_mono
@@ -588,11 +587,28 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                                 continue
                             if key not in working:
                                 continue
-                            state_delta, device_delta = (
-                                normalize_condition_delta(source)
-                                if message_type == "condition"
-                                else normalize_settings_delta(source, working[key])
-                            )
+                            if message_type == "condition":
+                                state_delta, device_delta = (
+                                    normalize_condition_delta(source)
+                                )
+                            else:
+                                # Reported condition so far, including
+                                # condition messages earlier in this batch.
+                                reported = {
+                                    **runtime_data.state_store.data[
+                                        "device_map"
+                                    ][key].condition,
+                                    **device_deltas.get(key, {}).get(
+                                        "condition", {}
+                                    ),
+                                }
+                                state_delta, device_delta = (
+                                    normalize_settings_delta(
+                                        source,
+                                        working[key],
+                                        condition=reported,
+                                    )
+                                )
                             # Keep accepted same-value fields so their store
                             # revisions still defeat an older HTTP snapshot.
                             state_deltas.setdefault(key, {}).update(state_delta)

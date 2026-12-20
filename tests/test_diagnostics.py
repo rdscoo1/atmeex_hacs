@@ -16,6 +16,7 @@ from custom_components.atmeex_cloud.diagnostics import (
 from custom_components.atmeex_cloud import AtmeexRuntimeData, AtmeexCoordinatorData
 
 from pytest_homeassistant_custom_component.common import MockConfigEntry
+from tests.conftest import coordinator_entry_kwargs
 
 
 @pytest.mark.asyncio
@@ -35,6 +36,7 @@ async def test_config_entry_diagnostics(hass):
         logging.getLogger(__name__),
         name="Test",
         update_method=_dummy_update,
+        **coordinator_entry_kwargs(),
     )
     coordinator.data = {
         "devices": [{"id": 1, "name": "Dev"}],
@@ -97,6 +99,7 @@ async def test_config_entry_diagnostics_serializes_api_error(hass):
         logging.getLogger(__name__),
         name="Test",
         update_method=_dummy_update,
+        **coordinator_entry_kwargs(),
     )
     coordinator.data = {
         "devices": [{"id": 1, "name": "Dev"}],
@@ -142,6 +145,7 @@ async def test_device_diagnostics(hass):
         logging.getLogger(__name__),
         name="Test",
         update_method=_dummy_update,
+        **coordinator_entry_kwargs(),
     )
 
     coordinator.data = {

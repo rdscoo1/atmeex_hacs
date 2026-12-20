@@ -14,6 +14,7 @@ from custom_components.atmeex_cloud.select import (
     async_setup_entry,
 )
 from custom_components.atmeex_cloud.api import ApiError, AtmeexDevice
+from tests.conftest import make_test_runtime
 
 
 def _make_selects(cond_overrides: dict | None = None):
@@ -38,8 +39,9 @@ def _make_selects(cond_overrides: dict | None = None):
         {"id": 1, "name": "Dev1", "model": "m", "online": True}
     )
 
-    hum = AtmeexHumidificationSelect(coordinator, api, dev)
-    breezer = AtmeexBreezerSelect(coordinator, api, dev)
+    runtime = make_test_runtime(coordinator, api)
+    hum = AtmeexHumidificationSelect(coordinator, api, dev, runtime)
+    breezer = AtmeexBreezerSelect(coordinator, api, dev, runtime)
 
     return hum, breezer, cond, api, coordinator
 
@@ -72,7 +74,7 @@ async def test_humidification_select_async_select_option():
 
     api.set_humid_stage.assert_awaited_once_with(1, 3)
     coord.async_request_refresh.assert_awaited_once()
-    assert not hasattr(hum, "_attr_current_option")
+    assert "_attr_current_option" not in vars(hum)
 
 
 @pytest.mark.asyncio
@@ -114,7 +116,7 @@ async def test_breezer_select_async_select_option():
 
     api.set_breezer_mode.assert_awaited_once_with(1, 3)
     coord.async_request_refresh.assert_awaited_once()
-    assert not hasattr(breezer, "_attr_current_option")
+    assert "_attr_current_option" not in vars(breezer)
 
 
 @pytest.mark.asyncio
@@ -226,7 +228,6 @@ def _make_breezer_with_runtime(state_overrides: dict | None = None):
         coordinator=coordinator,
         api=api,
         device=dev,
-        refresh_device_cb=refresh_cb,
         runtime=runtime,
     )
     return breezer, api, refresh_cb, runtime
@@ -265,7 +266,6 @@ async def test_humidification_select_uses_executor_pending_value():
         refresh_device=refresh,
     )
     hum._runtime = runtime
-    hum._refresh_device_cb = refresh
 
     await hum.async_select_option("3")
 
@@ -309,7 +309,6 @@ def _attach_select_runtime(hum, breezer, api, coordinator):
     )
     for entity in (hum, breezer):
         entity._runtime = runtime
-        entity._refresh_device_cb = refresh
     return refresh, runtime
 
 
@@ -352,7 +351,7 @@ async def test_select_api_error_is_translated_and_clears_pending(
     assert raised.value.__cause__ is error
     refresh.assert_awaited_once_with(1)
     for field in pending_fields:
-        assert runtime.get_pending(1, field) is None
+        assert runtime.command_executor.get_pending(1, field) is None
 
 
 @pytest.mark.asyncio
@@ -405,4 +404,4 @@ async def test_select_cancellation_recovers_and_clears_pending(
 
     refresh.assert_awaited_once_with(1)
     for field in pending_fields:
-        assert runtime.get_pending(1, field) is None
+        assert runtime.command_executor.get_pending(1, field) is None

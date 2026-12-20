@@ -196,24 +196,6 @@ def parse_atmeex_bool(value: Any) -> bool:
     raise ValueError("unsupported Atmeex boolean literal")
 
 
-def to_bool(value: Any) -> bool:
-    """Compatibility name for strict protocol boolean parsing."""
-    return parse_atmeex_bool(value)
-
-
-def serialize_api_error(error: Any) -> str | None:
-    """Return a JSON-safe error message for diagnostics/state attributes."""
-    if error is None:
-        return None
-    return str(error)
-
-
-def serialize_api_error_status(error: Any) -> int | None:
-    """Return the HTTP status for an API error when available."""
-    status = getattr(error, "status", None)
-    return status if isinstance(status, int) else None
-
-
 def _to_int(value: Any) -> int | None:
     """Safe int conversion, returns None on failure."""
     try:
@@ -278,16 +260,29 @@ def normalize_condition_delta(
 def normalize_settings_delta(
     settings_data: Mapping[str, Any],
     current_state: Mapping[str, Any],
+    *,
+    condition: Mapping[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Return isolated state and device deltas for a settings message."""
+    """Return isolated state and device deltas for a settings message.
+
+    Settings are targets, not what the device does. Like the poll
+    (_normalize_device_state), a target fills a state field only when the
+    device's reported condition lacks it, so an unacknowledged target never
+    shows as the actual state. The targets themselves always land in the
+    device's settings.
+    """
     state: dict[str, Any] = {}
     accepted: dict[str, Any] = {}
+
+    def reported(field: str) -> bool:
+        return condition.get(field) is not None
 
     if "u_pwr_on" in settings_data:
         parsed_power = _parsed_bool(settings_data["u_pwr_on"])
         if parsed_power is not None:
-            state["pwr_on"] = parsed_power
             accepted["u_pwr_on"] = parsed_power
+            if not reported("pwr_on"):
+                state["pwr_on"] = parsed_power
 
     effective_power = state.get("pwr_on", current_state.get("pwr_on", False))
     if "u_fan_speed" in settings_data:
@@ -296,7 +291,8 @@ def normalize_settings_delta(
             normalized_speed = api_to_fan_speed(parsed_speed)
             state["u_fan_speed"] = normalized_speed
             accepted["u_fan_speed"] = parsed_speed
-            if effective_power:
+            reported_speed = _to_int(condition.get("fan_speed"))
+            if effective_power and reported_speed in (None, 0):
                 state["fan_speed"] = normalized_speed
 
     for source, target in (
@@ -307,37 +303,23 @@ def normalize_settings_delta(
         if source in settings_data:
             parsed = _to_int(settings_data[source])
             if parsed is not None:
-                state[target] = parsed
                 accepted[source] = parsed
+                if not reported(target):
+                    state[target] = parsed
 
     for field in ("u_auto", "u_night"):
         if field in settings_data:
             parsed = _parsed_bool(settings_data[field])
             if parsed is not None:
-                state[field] = parsed
                 accepted[field] = parsed
+                if not reported(field):
+                    state[field] = parsed
 
     state["online"] = True
     device: dict[str, Any] = {"online": True}
     if accepted:
         device["settings"] = accepted
     return state, device
-
-
-def apply_condition_update(
-    state: dict[str, Any], condition_data: dict[str, Any]
-) -> dict[str, Any]:
-    """Apply an isolated WebSocket condition delta to an existing state."""
-    delta, _device_delta = normalize_condition_delta(condition_data)
-    return {**state, **delta}
-
-
-def apply_settings_update(
-    state: dict[str, Any], settings_data: dict[str, Any]
-) -> dict[str, Any]:
-    """Apply an isolated WebSocket settings delta to an existing state."""
-    delta, _device_delta = normalize_settings_delta(settings_data, state)
-    return {**state, **delta}
 
 
 def _normalize_device_state(item: dict[str, Any]) -> dict[str, Any]:
@@ -357,9 +339,9 @@ def _normalize_device_state(item: dict[str, Any]) -> dict[str, Any]:
     pwr_settings = st.get("u_pwr_on")
 
     if pwr_cond is not None:
-        pwr = to_bool(pwr_cond)
+        pwr = parse_atmeex_bool(pwr_cond)
     elif pwr_settings is not None:
-        pwr = to_bool(pwr_settings)
+        pwr = parse_atmeex_bool(pwr_settings)
     else:
         pwr = False
 
@@ -426,7 +408,7 @@ def _normalize_device_state(item: dict[str, Any]) -> dict[str, Any]:
         if val is None:
             val = st.get(bool_field)
         if val is not None:
-            out[bool_field] = to_bool(val)
+            out[bool_field] = parse_atmeex_bool(val)
 
     online = item.get("online")
     if online is not None:

@@ -46,13 +46,14 @@ custom_components/atmeex_cloud/
 ├── state_store.py     # AtmeexStateStore — canonical copy-on-write snapshot with
 │                      #   per-field revisions; merges poll/WS/refresh writes
 ├── command_executor.py # AtmeexCommandExecutor — per-device serialized commands,
-│                      #   generation-tracked optimistic pending values (TTL 10s)
+│                      #   generation-tracked optimistic pending values (10 s TTL,
+│                      #   counted from the end of the command)
 ├── api.py             # AtmeexApi HTTP client, AtmeexDevice + AtmeexState dataclasses,
 │                      #   typed sanitized errors, token recovery, bounded retries
 ├── websocket.py       # WebSocketManager — connection lifecycle, exponential backoff,
 │                      #   token refresh on unauthorized, one-shot reauth
 ├── runtime.py         # AtmeexRuntimeData dataclass — api, coordinator, state_store,
-│                      #   command_executor, task tracking, migration shims
+│                      #   command_executor, task tracking
 ├── entity_base.py     # AtmeexEntityMixin — _execute_command, _state_with_pending,
 │                      #   device_info, available; dynamic entity discovery
 ├── helpers.py         # Unit conversion, state normalization, WS delta normalization
@@ -113,6 +114,8 @@ Other invariants:
 
 - A device missing from **two consecutive successful** polls is marked `online=False` but kept (store's `_absence_counts`, `_absent_since`); it is retired (HA device + entities deleted) only after `DEVICE_RETIRE_GRACE_SEC` (7 days), so re-pairing a breezer keeps its HA setup. A failed poll never advances absence. The grace clock is in-memory (monotonic): it restarts on every HA restart, and a device that vanished *before* a restart is never in the store, so it is never auto-retired — removal is manual (the removal gate allows deleting a device absent from the inventory).
 - Detail hydration: a device whose detail fetch fails and that never had real detail is published from its list item with `online: False` (unavailable, never a guessed "off") until a detail succeeds.
+- WS `settings` messages carry targets, not reported state: `normalize_settings_delta(..., condition=...)` fills a state field (`pwr_on`, `fan_speed`, `damp_pos`, `hum_stg`, `u_temp_room`, `u_auto`, `u_night`) only when the device's reported condition lacks it — the same rule as the poll's `_normalize_device_state`. Targets always land in the device's `settings`.
+- Optimistic values never expire while their command is queued or running; `async_execute` starts the TTL when the command finishes. Per-device command locks are never dropped (not even by `remove_device`), so a removed-then-returning device can't get a second, parallel lock; take one with `executor.lock_for(device_id)`.
 - WS deltas always carry `online: True`, but `apply_websocket_delta` drops it for a device that `is_confirmed_absent` or that still lacks core state (`api.device_needs_detail`) after the delta — only a poll brings such a device back.
 - WS token-refresh failures: only `AtmeexAuthenticationError` starts reauth; transport/rate-limit/protocol errors count as a transport failure and the manager reconnects with backoff.
 - `setup_dynamic_device_entities` forgets a unique_id only once its entity-registry entry is gone, so a returning device whose entities were deleted gets them re-added, while unloaded/disabled/aborted entities stay known. Devices the store reports `is_confirmed_absent` are skipped, so a manual removal during the retirement grace is not undone; a returning device clears its absence and is re-added.

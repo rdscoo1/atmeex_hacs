@@ -19,7 +19,7 @@ from custom_components.atmeex_cloud.const import (
 from custom_components.atmeex_cloud.coordinator import (
     AtmeexCoordinator as RealAtmeexCoordinator,
 )
-from custom_components.atmeex_cloud.helpers import to_bool, _normalize_device_state
+from custom_components.atmeex_cloud.helpers import _normalize_device_state
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 
 
@@ -573,14 +573,18 @@ async def test_websocket_settings_message_updates_state(monkeypatch):
     state = runtime.coordinator.data["states"]["1"]
     assert runtime.coordinator.update_calls == 1
     assert state["u_fan_speed"] == 4
-    assert state["fan_speed"] == 4
+    # The device reports fan/humidifier/damper in condition: targets don't
+    # replace them; only u_temp_room (absent from condition) is filled.
+    assert state["fan_speed"] == 3
     assert state["pwr_on"] is True
     assert state["u_temp_room"] == 215
-    assert state["hum_stg"] == 2
-    assert state["damp_pos"] == 1
+    assert state["hum_stg"] == 0
+    assert state["damp_pos"] == 0
     settings = runtime.coordinator.data["device_map"]["1"].settings
     assert settings["u_fan_speed"] == 3
     assert settings["u_pwr_on"] is True
+    assert settings["u_hum_stg"] == 2
+    assert settings["u_damp_pos"] == 1
 
 async def test_websocket_logbook_device_events_are_throttled(monkeypatch):
     import custom_components.atmeex_cloud.websocket as websocket_mod
@@ -1395,9 +1399,9 @@ async def test_ws_condition_update_normalizes_into_state(
         pytest.param(
             {"pwr_on": 1, "fan_speed": 2},
             {"u_fan_speed": 4},
-            # API 4 → HA 5; fan_speed synced because device is on
-            {"u_fan_speed": 5, "fan_speed": 5},
-            id="fan-speed-synced-when-on",
+            # API 4 → HA 5 target; the reported speed (API 2 → HA 3) stays
+            {"u_fan_speed": 5, "fan_speed": 3},
+            id="fan-target-does-not-override-reported-speed",
         ),
         pytest.param(
             {"pwr_on": 0, "fan_speed": 3},
@@ -1409,21 +1413,23 @@ async def test_ws_condition_update_normalizes_into_state(
         pytest.param(
             {"pwr_on": 0, "fan_speed": 2},
             {"u_pwr_on": 1, "u_fan_speed": 4},
-            # fan_speed follows the new power state within one payload
-            {"pwr_on": True, "u_fan_speed": 5, "fan_speed": 5},
-            id="power-and-speed-in-single-payload",
+            # An unacknowledged power target never shows as the actual state
+            {"pwr_on": False, "u_fan_speed": 5, "fan_speed": 3},
+            id="power-target-does-not-override-reported-power",
         ),
         pytest.param(
             None,
             {"u_pwr_on": 0, "u_temp_room": "215", "u_hum_stg": 3, "u_damp_pos": 2},
+            # Condition reports pwr_on/hum_stg/damp_pos; only the field it
+            # lacks (u_temp_room) is taken from the target.
             {
-                "pwr_on": False,
+                "pwr_on": True,
                 "u_temp_room": 215,
-                "hum_stg": 3,
-                "damp_pos": 2,
+                "hum_stg": 0,
+                "damp_pos": 0,
                 "online": True,
             },
-            id="all-settings-fields-applied",
+            id="settings-fill-only-fields-condition-lacks",
         ),
         pytest.param(
             {"online": False},

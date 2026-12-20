@@ -11,6 +11,7 @@ from custom_components.atmeex_cloud.fan import AtmeexFanEntity
 from custom_components.atmeex_cloud.fan import async_setup_entry
 from custom_components.atmeex_cloud.api import ApiError, AtmeexDevice
 from custom_components.atmeex_cloud.command_executor import AtmeexCommandExecutor
+from tests.conftest import make_test_runtime
 
 
 def _make_fan_entity():
@@ -32,8 +33,9 @@ def _make_fan_entity():
         {"id": 1, "name": "Dev1", "model": "m", "online": True}
     )
 
-    # runtime=None for backward compatibility in simple tests
-    fan = AtmeexFanEntity(coordinator, api, "entry1", dev, runtime=None)
+    fan = AtmeexFanEntity(
+        coordinator, api, "entry1", dev, runtime=make_test_runtime(coordinator, api)
+    )
     return fan, cond, api, coordinator
 
 
@@ -180,7 +182,7 @@ async def test_fan_partial_compound_api_failure_recovers_once_and_clears_pending
     api.set_fan_speed.assert_awaited_once_with(1, 5)
     api.set_power.assert_awaited_once_with(1, True)
     coordinator.async_request_refresh.assert_awaited_once()
-    executor = fan._fallback_command_executor
+    executor = fan._runtime.command_executor
     assert executor.get_pending(1, "fan_speed") is None
     assert executor.get_pending(1, "pwr_on") is None
 
@@ -199,7 +201,7 @@ async def test_fan_partial_compound_cancellation_recovers_once_and_clears_pendin
     api.set_power.side_effect = blocked_power_write
     task = asyncio.create_task(fan.async_set_percentage(75))
     await power_write_started.wait()
-    executor = fan._fallback_command_executor
+    executor = fan._runtime.command_executor
     assert executor.get_pending(1, "fan_speed").value == 5
     assert executor.get_pending(1, "pwr_on").value is True
     task.cancel()
@@ -319,7 +321,7 @@ async def test_fan_speed_matching_target_but_not_displayed_state_is_sent():
 
 
 @pytest.mark.asyncio
-async def test_fan_identical_speed_is_sent_while_slow_command_outlives_pending():
+async def test_fan_identical_speed_is_sent_while_slow_command_runs():
     fan, api, coordinator = _fan_with_targets(u_pwr_on=True, u_fan_speed=2)
 
     async def refresh(_device_id):
@@ -331,7 +333,7 @@ async def test_fan_identical_speed_is_sent_while_slow_command_outlives_pending()
             )
         }
 
-    fan._fallback_command_executor = AtmeexCommandExecutor(
+    fan._runtime.command_executor = AtmeexCommandExecutor(
         refresh, pending_ttl=0.01
     )
     release = asyncio.Event()
@@ -345,7 +347,7 @@ async def test_fan_identical_speed_is_sent_while_slow_command_outlives_pending()
     api.set_fan_speed.side_effect = set_fan_speed
 
     slow = asyncio.create_task(fan.async_set_percentage(75))  # speed 5
-    await asyncio.sleep(0.05)  # its pending value has expired, PUT still open
+    await asyncio.sleep(0.05)  # longer than the TTL; the PUT is still open
     # Matches the stored target, but the in-flight write will change it.
     queued = asyncio.create_task(fan.async_set_percentage(43))  # speed 3
     await asyncio.sleep(0)
