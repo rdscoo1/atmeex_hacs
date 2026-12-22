@@ -510,7 +510,7 @@ async def test_synchronous_factory_failure_cleans_generation_and_recovers():
 
 
 @pytest.mark.asyncio
-async def test_recovery_bug_does_not_mask_a_translated_api_error():
+async def test_recovery_bug_does_not_mask_a_translated_api_error(caplog):
     executor = AtmeexCommandExecutor(
         AsyncMock(side_effect=RuntimeError("recovery bug"))
     )
@@ -530,6 +530,8 @@ async def test_recovery_bug_does_not_mask_a_translated_api_error():
     assert raised.value.translation_domain == "atmeex_cloud"
     assert raised.value.translation_key == "command_failed"
     assert raised.value.__cause__ is api_error
+    assert "operation=set_speed error=AtmeexApiError status=503" in caplog.text
+    assert "write failed (status=503)" not in caplog.text
     assert executor.get_pending(1, "fan_speed") is None
 
 
