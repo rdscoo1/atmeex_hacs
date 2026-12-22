@@ -1445,3 +1445,52 @@ async def test_put_is_resent_at_most_once(monkeypatch):
         await api.set_fan_speed(1, 3)
 
     assert len(session.requests) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failure,reported,stored,online,expected",
+    [
+        (TimeoutError(), -1000, -1000, True, ["PUT", "GET"]),
+        (TimeoutError(), 100, -1000, True, None),
+        (TimeoutError(), -1000, 100, True, None),
+        (TimeoutError(), -1000, -1000, False, None),
+        (FakeResponse(503), 100, 100, True, ["PUT", "GET", "PUT"]),
+        (FakeResponse(503), -1000, -1000, True, ["PUT", "GET"]),
+    ],
+)
+async def test_heater_write_checks_both_values_before_retry(
+    monkeypatch, failure, reported, stored, online, expected
+):
+    session = FakeSession()
+    session.queue_response(failure)
+    session.queue_response(FakeResponse(200, json_data={
+        "id": 1, "online": online,
+        "condition": {"u_temp_room": reported},
+        "settings": {"u_temp_room": stored},
+    }))
+    session.queue_response(FakeResponse(200))
+    api = AtmeexApi(session)
+    api._token = "t"
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    if expected is None:
+        with pytest.raises(AtmeexConnectionError):
+            await api.set_heater_off(1)
+    else:
+        await api.set_heater_off(1)
+    assert [r[0] for r in session.requests] == (expected or ["PUT", "GET"])
+    assert session.requests[1][4] == API_CONFIRM_TIMEOUT_SEC
+
+
+@pytest.mark.asyncio
+async def test_failed_heater_readback_preserves_original_error():
+    session = FakeSession()
+    session.queue_response(FakeResponse(502))
+    session.queue_response(FakeResponse(503))
+    api = AtmeexApi(session)
+    api._token = "t"
+    with pytest.raises(AtmeexConnectionError) as caught:
+        await api.set_target_temperature(1, 21)
+    assert caught.value.status == 502
+    assert caught.value.operation == "set_target_temperature"
+    assert [r[0] for r in session.requests] == ["PUT", "GET"]

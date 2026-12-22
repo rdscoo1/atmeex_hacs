@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -677,6 +677,7 @@ class AtmeexApi:
         json_body: Any | None = None,
         expect_json: bool = True,
         quick: bool = False,
+        confirm_write: Callable[[], Awaitable[bool]] | None = None,
     ) -> Any:
         """quick=True: one short attempt, plus the single 401 recover+replay."""
         await self._ensure_token()
@@ -710,6 +711,14 @@ class AtmeexApi:
                     await self._recover_locked(snapshot, err.status or 401)
                 recovered_auth = True
             except (AtmeexConnectionError, AtmeexRateLimitError) as err:
+                # A lost response can hide a successful write. A negative
+                # readback alone never authorizes replay.
+                if (
+                    confirm_write is not None
+                    and isinstance(err, AtmeexConnectionError)
+                    and await confirm_write()
+                ):
+                    return None
                 # Writes are resent only when the cloud provably never applied
                 # them; after a timeout or a 500 a late duplicate could race
                 # the user's next command.
@@ -872,12 +881,25 @@ class AtmeexApi:
         body: dict[str, Any],
         action_name: str,
     ) -> None:
+        async def heater_confirmed() -> bool:
+            try:
+                device = await self.get_device(device_id, quick=True)
+            except AtmeexApiError:
+                return False
+            target = body["u_temp_room"]
+            return (
+                device.online
+                and device.condition.get("u_temp_room") == target
+                and device.settings.get("u_temp_room") == target
+            )
+
         await self._request(
             "PUT",
             _device_url(device_id, "/params"),
             operation=action_name,
             json_body=body,
             expect_json=False,
+            confirm_write=heater_confirmed if body.keys() == {"u_temp_room"} else None,
         )
 
     async def set_power(self, device_id: int | str, on: bool) -> None:

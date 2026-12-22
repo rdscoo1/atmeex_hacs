@@ -349,6 +349,14 @@ class AtmeexCommandExecutor:
                         # per-device lock has been acquired.
                         await operation()
                     except ApiError as err:
+                        # Never log raw transport messages, URLs or response bodies.
+                        _LOGGER.warning(
+                            "Atmeex write failed: operation=%s error=%s status=%s cause=%s",
+                            err.operation,
+                            type(err).__name__,
+                            err.status,
+                            type(err.__cause__).__name__ if err.__cause__ else "-",
+                        )
                         try:
                             await self._recover_after_write_failure(device_id)
                         finally:
