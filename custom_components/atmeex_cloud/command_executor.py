@@ -12,7 +12,7 @@ from typing import Any
 
 from homeassistant.exceptions import HomeAssistantError
 
-from .api import ApiError
+from .api import ApiError, AtmeexProtocolError
 from .const import DOMAIN
 from .helpers import normalize_device_id
 
@@ -350,12 +350,16 @@ class AtmeexCommandExecutor:
                         await operation()
                     except ApiError as err:
                         # Never log raw transport messages, URLs or response bodies.
+                        detail = ""
+                        if isinstance(err, AtmeexProtocolError) and err.heater_rejection:
+                            detail = f" u_temp_room={err.heater_rejection}"
                         _LOGGER.warning(
-                            "Atmeex write failed: operation=%s error=%s status=%s cause=%s",
+                            "Atmeex write failed: operation=%s error=%s status=%s cause=%s%s",
                             err.operation,
                             type(err).__name__,
                             err.status,
                             type(err.__cause__).__name__ if err.__cause__ else "-",
+                            detail,
                         )
                         try:
                             await self._recover_after_write_failure(device_id)
