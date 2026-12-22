@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import json
 import logging
 import math
 import re
@@ -73,6 +74,56 @@ class AtmeexConnectionError(AtmeexApiError):
 
 class AtmeexProtocolError(AtmeexApiError):
     """The cloud response violates the documented payload contract."""
+
+    heater_rejection: str | None = None
+
+
+def _heater_rejection(body: bytes) -> str:
+    """Extract only known heater constraints, never vendor text or inputs."""
+    if len(body) > 16384:
+        return "unknown"
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return "unknown"
+    if not isinstance(payload, dict):
+        return "unknown"
+
+    detail = payload.get("detail", payload.get("message"))
+    if isinstance(detail, str):
+        message = detail.casefold()
+        if "u_temp_room" not in message:
+            return "unknown"
+        if "unsupported command" in message or "неподдерживаемая команда" in message:
+            return "unsupported_command"
+        if "out of range" in message or "диапазон" in message:
+            return "out_of_range"
+        return "invalid_value"
+
+    if isinstance(detail, list):
+        for item in detail:
+            if not isinstance(item, dict):
+                continue
+            loc = item.get("loc")
+            if not isinstance(loc, list) or not loc or loc[-1] != "u_temp_room":
+                continue
+            rule = item.get("type")
+            for bound, name in (
+                ("ge", "greater_than_equal"),
+                ("gt", "greater_than"),
+                ("le", "less_than_equal"),
+                ("lt", "less_than"),
+            ):
+                if rule not in (name, f"value_error.number.not_{bound}"):
+                    continue
+                ctx = item.get("ctx")
+                if isinstance(ctx, dict):
+                    value = ctx.get(bound, ctx.get("limit_value"))
+                    if type(value) is int and -1000 <= value <= 1000:
+                        return f"{bound}={value}"
+                return "out_of_range"
+            return "invalid_value"
+    return "unknown"
 
 
 class AtmeexRateLimitError(AtmeexApiError):
@@ -466,8 +517,15 @@ class AtmeexApi:
     ) -> Any:
         retry_after = _retry_after_seconds(response.headers.get("Retry-After"))
         if response.status >= 400:
-            await response.read()
-            raise _error_for_status(operation, response.status, retry_after)
+            body = await response.read()
+            error = _error_for_status(operation, response.status, retry_after)
+            if (
+                response.status == 422
+                and operation in ("set_heater_off", "set_target_temperature")
+                and isinstance(error, AtmeexProtocolError)
+            ):
+                error.heater_rejection = _heater_rejection(body)
+            raise error
         if not expect_json:
             await response.read()
             return None

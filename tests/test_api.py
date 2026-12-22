@@ -1494,3 +1494,63 @@ async def test_failed_heater_readback_preserves_original_error():
     assert caught.value.status == 502
     assert caught.value.operation == "set_target_temperature"
     assert [r[0] for r in session.requests] == ["PUT", "GET"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ('{"message":"Неподдерживаемая команда: u_temp_room"}', "unsupported_command"),
+        ('{"detail":"u_temp_room out of range: secret"}', "out_of_range"),
+        (
+            (
+                '{"detail":[{"loc":["body","u_temp_room"],"type":"greater_than_equal",'
+                '"ctx":{"ge":100},"input":"secret"}]}'
+            ),
+            "ge=100",
+        ),
+        (
+            (
+                '{"detail":[{"loc":["u_temp_room"],"type":"value_error.number.not_le",'
+                '"ctx":{"limit_value":300}}]}'
+            ),
+            "le=300",
+        ),
+        ('{"message":"secret"}', "unknown"),
+        ('{"detail":[{"loc":["other"],"type":"greater_than"}]}', "unknown"),
+        (
+            (
+                '{"detail":[{"loc":["u_temp_room"],"type":"greater_than",'
+                '"ctx":{"gt":"secret"}}]}'
+            ),
+            "out_of_range",
+        ),
+        ("secret", "unknown"),
+        ("[" * 2000, "unknown"),
+        ("x" * 17000, "unknown"),
+    ],
+)
+async def test_heater_422_reports_safe_constraint_without_replay(body, reason, caplog):
+    from homeassistant.exceptions import HomeAssistantError
+
+    from custom_components.atmeex_cloud.command_executor import AtmeexCommandExecutor
+
+    session = FakeSession()
+    session.queue_response(FakeResponse(422, text_data=body))
+    api = AtmeexApi(session)
+    api._token = "t"
+    executor = AtmeexCommandExecutor(AsyncMock())
+    with pytest.raises(HomeAssistantError) as caught:
+        await executor.async_execute(
+            1,
+            lambda: api.set_heater_off(1),
+            pending={"u_temp_room": -1000},
+            translation_key="command_failed",
+        )
+    error = caught.value.__cause__
+    assert isinstance(error, AtmeexProtocolError)
+    assert error.status == 422
+    assert error.heater_rejection == reason
+    assert f"u_temp_room={reason}" in caplog.text
+    assert "secret" not in caplog.text + str(error)
+    assert [r[0] for r in session.requests] == ["PUT"]
